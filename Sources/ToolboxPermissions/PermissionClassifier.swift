@@ -1,4 +1,5 @@
 import BSVWallet
+import ToolboxCore
 
 public struct WalletPermissionPolicy: Hashable, Codable, Sendable {
     public let adminOriginator: CanonicalOriginator
@@ -69,7 +70,7 @@ public struct WalletPermissionClassifier: Sendable {
         case .signAction, .abortAction:
             return authenticated()
         case .listActions(let request):
-            switch Self.ordinaryListActionLabels(request.labels) {
+            switch Self.ordinaryListActionLabels(request.labels.map(WalletIdentifierName.normalized)) {
             case .failure(let rejection): return denied(rejection)
             case .success(let labels):
                 return requirementsForLabels(
@@ -420,6 +421,9 @@ public struct WalletPermissionClassifier: Sendable {
         originator: CanonicalOriginator,
         missing: MissingPermissionBehavior
     ) -> Result<PermissionRequirement, PermissionPolicyRejection> {
+        // Checked and granted on the name storage will use, so `"Default"` or `" p x"` is the
+        // reserved or `p` basket it reaches, not an ordinary one.
+        let basket = WalletIdentifierName.normalized(basket)
         if basket == "default" || basket.hasPrefix("admin")
             || basket == Self.basketPrefixOutputsSpecOp {
             return .failure(.reservedBasket(basket))
@@ -460,7 +464,7 @@ public struct WalletPermissionClassifier: Sendable {
         missing: MissingPermissionBehavior,
         to requirements: inout [PermissionRequirement]
     ) -> Result<Void, PermissionPolicyRejection> {
-        for label in labels {
+        for label in labels.map(WalletIdentifierName.normalized) {
             if label.hasPrefix("admin") { return .failure(.reservedLabel(label)) }
             if label.hasPrefix("p ") {
                 return .failure(.unsupportedPermissionScheme(kind: "label", scheme: Self.scheme(in: label)))
