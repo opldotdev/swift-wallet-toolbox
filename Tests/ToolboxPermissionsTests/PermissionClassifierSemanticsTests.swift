@@ -315,6 +315,51 @@ final class PermissionClassifierSemanticsTests: XCTestCase {
         }
     }
 
+    /// Prefixes are tested on UTF-8 bytes, as storage's TS reference does: a combining mark
+    /// after the prefix joins it into one character, which `hasPrefix` would not match.
+    func testPrefixesMatchWhenACombiningMarkFollows() throws {
+        let classifier = try makeClassifier()
+        let outpoint = try testOutpoint()
+        for (basket, expected) in [
+            ("p \u{301}color x", PermissionPolicyRejection.unsupportedPermissionScheme(kind: "basket", scheme: "\u{301}color")),
+            ("admin\u{301} x", .reservedBasket("admin\u{301} x")),
+        ] {
+            let request = WalletRequest.action(.relinquishOutput(try .init(basket: basket, output: outpoint)))
+            XCTAssertEqual(classifier.classify(request, originator: originator).decision, .denied(expected), basket)
+        }
+        let label = WalletRequest.action(.createAction(try .init(description: "label", labels: ["admin\u{301} x"])))
+        XCTAssertEqual(
+            classifier.classify(label, originator: originator).decision,
+            .denied(.reservedLabel("admin\u{301} x"))
+        )
+        let time = WalletRequest.action(.listActions(try .init(labels: ["action time from \u{301}5"])))
+        guard case .denied(.invalidActionTimeLabel) = classifier.classify(time, originator: originator).decision else {
+            return XCTFail("expected invalid time-label denial")
+        }
+    }
+
+    /// `balance <basket>` lists `<basket>`'s balance, so it is checked on `<basket>` and granted
+    /// under one spelling, whatever spaces or case the app used.
+    func testBalanceListingIsCheckedOnItsBasket() throws {
+        let classifier = try makeClassifier()
+        for (basket, expected) in [
+            ("balance default", PermissionPolicyRejection.reservedBasket("default")),
+            ("Balance  Admin x", .reservedBasket("admin x")),
+            ("balance p color x", .unsupportedPermissionScheme(kind: "basket", scheme: "color")),
+        ] {
+            let request = WalletRequest.action(.listOutputs(try .init(basket: basket)))
+            XCTAssertEqual(classifier.classify(request, originator: originator).decision, .denied(expected), basket)
+        }
+        for basket in ["balance tokens", " Balance  Tokens"] {
+            let request = WalletRequest.action(.listOutputs(try .init(basket: basket)))
+            let plan = try authorizationPlan(classifier.classify(request, originator: originator).decision)
+            guard case .basketAccess(let scope) = plan.requirements.single?.scope else {
+                return XCTFail("expected basket access for \(basket)")
+            }
+            XCTAssertEqual(scope.basket, "balance tokens", basket)
+        }
+    }
+
     /// A grant is asked for and kept under the name storage uses, so `" Tokens"` and `"tokens"`
     /// are one basket and one grant.
     func testBasketAndLabelScopesUseTheNormalizedName() throws {

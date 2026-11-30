@@ -65,6 +65,23 @@ final class PermissionTokenRepositoryTests: XCTestCase {
         XCTAssertNil(result)
     }
 
+    /// A token minted before basket names were normalized holds the name as the app sent it.
+    /// Storage reads that basket as its normalized name, so the token still covers it.
+    func testUnnormalizedBasketTokenCoversTheNormalizedBasket() async throws {
+        let wallet = RepositoryTestWallet(rootKey: try testPrivateKey(23))
+        let originator = try CanonicalOriginator("example.com")
+        let legacy = PermissionToken.dbap(try .init(
+            scope: .init(originator: originator, basket: " Payments"),
+            expiry: 0
+        ))
+        await wallet.setPage(offset: 0, result: try await page(total: 1, tokens: [legacy], wallet: wallet))
+
+        let match = try await repository(wallet: wallet).findCovering(
+            .basketAccess(.init(originator: originator, basket: "payments")), nowUnixTime: 1
+        )
+        XCTAssertEqual(match?.token, legacy)
+    }
+
     func testMalformedCandidateDoesNotHideLaterValidToken() async throws {
         let wallet = RepositoryTestWallet(rootKey: try testPrivateKey(40))
         let token = PermissionToken.dbap(try .init(scope: try dbapScope(), expiry: 0))

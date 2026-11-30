@@ -504,7 +504,10 @@ private extension PermissionTokenRepository {
         case (.dpacp(let grant), .protocolAccess(let request)):
             return grant.scope == request
         case (.dbap(let grant), .basketAccess(let request)):
-            return grant.scope == request
+            // A token minted before names were normalized (or by another wallet) may hold
+            // `"Tokens"`; storage reads it as `tokens`, so it covers the normalized request.
+            return grant.scope.originator == request.originator
+                && WalletIdentifierName.normalized(grant.scope.basket) == request.basket
         case (.dcap(let grant), .certificateAccess(let request)):
             return grant.scope.originator == request.originator
                 && grant.scope.privileged == request.privileged
