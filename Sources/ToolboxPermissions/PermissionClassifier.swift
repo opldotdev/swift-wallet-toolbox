@@ -444,7 +444,7 @@ public struct WalletPermissionClassifier: Sendable {
     }
 
     private static func reservedBasketRejection(_ basket: String) -> PermissionPolicyRejection? {
-        if basket == "default" || starts(basket, with: "admin") || basket == basketPrefixOutputsSpecOp {
+        if basket == "default" || starts(basket, with: "admin") || listOutputsSpecOpBaskets.contains(basket) {
             return .reservedBasket(basket)
         }
         if starts(basket, with: "p ") {
@@ -489,7 +489,9 @@ public struct WalletPermissionClassifier: Sendable {
         to requirements: inout [PermissionRequirement]
     ) -> Result<Void, PermissionPolicyRejection> {
         for label in labels.map(WalletIdentifierName.normalized) {
-            if Self.starts(label, with: "admin") { return .failure(.reservedLabel(label)) }
+            if Self.starts(label, with: "admin") || Self.listActionsSpecOpLabels.contains(label) {
+                return .failure(.reservedLabel(label))
+            }
             if Self.starts(label, with: "p ") {
                 return .failure(.unsupportedPermissionScheme(kind: "label", scheme: Self.scheme(in: label)))
             }
@@ -546,11 +548,29 @@ public struct WalletPermissionClassifier: Sendable {
         return UInt64(text)
     }
 
-    /// `ListOutputsSpecOp.basketPrefixOutputs` in `ToolboxStorage`, which this module does not
-    /// import. It lists every `p` basket in a namespace past that namespace's permission module,
-    /// so it is admin-only, as `WalletPermissionsManager.isAdminBasket` has it.
-    static let basketPrefixOutputsSpecOp =
-        "b9184a72141e6a4d3d148c67a6d0ad92864a4d85290579ea5bef8bd62eb01b6f"
+    /// The `listOutputs` special-operation basket names, `ListOutputsSpecOp.all` in
+    /// `ToolboxStorage`, which this module does not import. Storage runs an operation for these
+    /// instead of listing a basket, and each reaches past an ordinary basket grant: the wallet's
+    /// change balance and change outputs (the `default` basket), marking change unspendable,
+    /// changing the change settings, and every `p` basket in a namespace past that namespace's
+    /// permission module. So all of them are admin-only. `@bsv/wallet-toolbox`'s
+    /// `WalletPermissionsManager.isAdminBasket` reserves only the last.
+    static let listOutputsSpecOpBaskets: Set<String> = [
+        "893b7646de0e1c9f741bd6e9169b76a8847ae34adef7bef1e6a285371206d2e8", // walletBalance
+        "284570a6213a74ba861c38b1cf790e1e400d9cf9324454b76ea98860b6031c1a", // walletManagedUtxos
+        "5a76fd430a311f8bc0553859061710a4475c19fed46e2ff95969aa918e612e57", // invalidChange
+        "a4979d28ced8581e9c1c92f1001cc7cb3aabf8ea32e10888ad898f0a509a3929", // setWalletChangeParams
+        "b9184a72141e6a4d3d148c67a6d0ad92864a4d85290579ea5bef8bd62eb01b6f", // basketPrefixOutputs
+    ]
+
+    /// The `listActions` special-operation labels (`@bsv/wallet-toolbox` `src/sdk/types.ts`):
+    /// storage lists the wallet's `nosend` or failed actions instead of the label, and with the
+    /// `abort` or `unfail` label also changes them. Both reach every action in the wallet, so
+    /// they are admin-only.
+    static let listActionsSpecOpLabels: Set<String> = [
+        "ac6b20a3bb320adafecd637b25c84b792ad828d3aa510d05dc841481f664277d", // specOpNoSendActions
+        "97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153", // specOpFailedActions
+    ]
 
     private static func scheme(in name: String) -> String {
         // Split on the space byte: a space followed by a combining mark is one character.
