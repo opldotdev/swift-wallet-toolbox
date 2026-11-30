@@ -1,4 +1,5 @@
 import BSVWallet
+import ToolboxCore
 
 public struct WalletPermissionPolicy: Hashable, Codable, Sendable {
     public let adminOriginator: CanonicalOriginator
@@ -69,7 +70,7 @@ public struct WalletPermissionClassifier: Sendable {
         case .signAction, .abortAction:
             return authenticated()
         case .listActions(let request):
-            switch Self.ordinaryListActionLabels(request.labels) {
+            switch Self.ordinaryListActionLabels(request.labels.map(WalletIdentifierName.normalized)) {
             case .failure(let rejection): return denied(rejection)
             case .success(let labels):
                 return requirementsForLabels(
@@ -363,8 +364,8 @@ public struct WalletPermissionClassifier: Sendable {
         originator: CanonicalOriginator,
         missing: MissingPermissionBehavior
     ) -> Result<PermissionRequirement?, PermissionPolicyRejection> {
-        if name.hasPrefix("admin") { return .failure(.reservedProtocol(name)) }
-        if name.hasPrefix("p ") {
+        if Self.starts(name, with: "admin") { return .failure(.reservedProtocol(name)) }
+        if Self.starts(name, with: "p ") {
             return .failure(.unsupportedPermissionScheme(kind: "protocol", scheme: Self.scheme(in: name)))
         }
         if level == 0 { return .success(nil) }
@@ -420,18 +421,45 @@ public struct WalletPermissionClassifier: Sendable {
         originator: CanonicalOriginator,
         missing: MissingPermissionBehavior
     ) -> Result<PermissionRequirement, PermissionPolicyRejection> {
-        if basket == "default" || basket.hasPrefix("admin")
-            || basket == Self.basketPrefixOutputsSpecOp {
-            return .failure(.reservedBasket(basket))
-        }
-        if basket.hasPrefix("p ") {
-            return .failure(.unsupportedPermissionScheme(kind: "basket", scheme: Self.scheme(in: basket)))
+        // Checked and granted on the name storage will use, so `"Default"` or `" p x"` is the
+        // reserved or `p` basket it reaches, not an ordinary one.
+        var basket = WalletIdentifierName.normalized(basket)
+        // A `balance <basket>` listing is answered from `<basket>` (the wallet normalizes the
+        // remainder again before it asks storage), so it is checked on that basket, and granted
+        // under one spelling of it.
+        if usage == .basketListing, Self.starts(basket, with: Self.balanceBasketPrefix) {
+            let target = WalletIdentifierName.normalized(
+                String(decoding: basket.utf8.dropFirst(Self.balanceBasketPrefix.utf8.count), as: UTF8.self)
+            )
+            if let rejection = Self.reservedBasketRejection(target) { return .failure(rejection) }
+            basket = Self.balanceBasketPrefix + target
+        } else if let rejection = Self.reservedBasketRejection(basket) {
+            return .failure(rejection)
         }
         return .success(.init(
             scope: .basketAccess(.init(originator: originator, basket: basket)),
             usage: usage,
             whenMissing: missing
         ))
+    }
+
+    private static func reservedBasketRejection(_ basket: String) -> PermissionPolicyRejection? {
+        if basket == "default" || starts(basket, with: "admin") || basket == basketPrefixOutputsSpecOp {
+            return .reservedBasket(basket)
+        }
+        if starts(basket, with: "p ") {
+            return .unsupportedPermissionScheme(kind: "basket", scheme: scheme(in: basket))
+        }
+        return nil
+    }
+
+    /// `ListOutputsSpecOp.balanceBasketPrefix` in `ToolboxStorage`.
+    static let balanceBasketPrefix = "balance "
+
+    /// A prefix test on UTF-8 bytes, as TS `startsWith` tests code units. `hasPrefix` compares
+    /// whole characters, so `"p \u{301}color x"` would not start with `"p "` there.
+    private static func starts(_ value: String, with prefix: String) -> Bool {
+        value.utf8.starts(with: prefix.utf8)
     }
 
     private func requirementsForLabels(
@@ -460,9 +488,9 @@ public struct WalletPermissionClassifier: Sendable {
         missing: MissingPermissionBehavior,
         to requirements: inout [PermissionRequirement]
     ) -> Result<Void, PermissionPolicyRejection> {
-        for label in labels {
-            if label.hasPrefix("admin") { return .failure(.reservedLabel(label)) }
-            if label.hasPrefix("p ") {
+        for label in labels.map(WalletIdentifierName.normalized) {
+            if Self.starts(label, with: "admin") { return .failure(.reservedLabel(label)) }
+            if Self.starts(label, with: "p ") {
                 return .failure(.unsupportedPermissionScheme(kind: "label", scheme: Self.scheme(in: label)))
             }
             switch protocolRequirement(
@@ -489,13 +517,13 @@ public struct WalletPermissionClassifier: Sendable {
         var from: UInt64?
         var to: UInt64?
         for label in labels {
-            if label.hasPrefix("action time from ") {
+            if starts(label, with: "action time from ") {
                 guard from == nil,
                       let value = timestamp(after: "action time from ", in: label) else {
                     return .failure(.invalidActionTimeLabel(label))
                 }
                 from = value
-            } else if label.hasPrefix("action time to ") {
+            } else if starts(label, with: "action time to ") {
                 guard to == nil,
                       let value = timestamp(after: "action time to ", in: label) else {
                     return .failure(.invalidActionTimeLabel(label))
@@ -512,7 +540,7 @@ public struct WalletPermissionClassifier: Sendable {
     }
 
     private static func timestamp(after prefix: String, in label: String) -> UInt64? {
-        let text = String(label.dropFirst(prefix.count))
+        let text = String(decoding: label.utf8.dropFirst(prefix.utf8.count), as: UTF8.self)
         guard !text.isEmpty,
               text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
         return UInt64(text)
@@ -525,8 +553,9 @@ public struct WalletPermissionClassifier: Sendable {
         "b9184a72141e6a4d3d148c67a6d0ad92864a4d85290579ea5bef8bd62eb01b6f"
 
     private static func scheme(in name: String) -> String {
-        let parts = name.split(separator: " ", omittingEmptySubsequences: true)
-        return parts.count > 1 ? String(parts[1]) : ""
+        // Split on the space byte: a space followed by a combining mark is one character.
+        let parts = name.utf8.split(separator: 0x20, omittingEmptySubsequences: true)
+        return parts.count > 1 ? String(decoding: parts[1], as: UTF8.self) : ""
     }
 
     private static func missingBehavior(_ seekPermission: Bool) -> MissingPermissionBehavior {

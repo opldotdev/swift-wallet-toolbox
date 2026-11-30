@@ -277,6 +277,109 @@ final class PermissionClassifierSemanticsTests: XCTestCase {
         )
     }
 
+    /// Storage trims and lowercases a basket or label before it stores or matches it, so the
+    /// reserved and `p` checks are made on that name: a case or whitespace variant reaches the
+    /// same basket and is refused the same way.
+    func testReservedAndUnsupportedNamespacesFailClosedForCaseAndWhitespaceVariants() throws {
+        let classifier = try makeClassifier()
+        let outpoint = try testOutpoint()
+        let specOp = "B9184A72141E6A4D3D148C67A6D0AD92864A4D85290579EA5BEF8BD62EB01B6F"
+        let basketCases: [(String, PermissionPolicyRejection)] = [
+            ("Default", .reservedBasket("default")),
+            (" default\t", .reservedBasket("default")),
+            ("ADMIN tokens", .reservedBasket("admin tokens")),
+            (specOp, .reservedBasket(specOp.lowercased())),
+            ("P btms tokens", .unsupportedPermissionScheme(kind: "basket", scheme: "btms")),
+            ("\u{3000}p color assets", .unsupportedPermissionScheme(kind: "basket", scheme: "color")),
+        ]
+        for (basket, expected) in basketCases {
+            let relinquish = WalletRequest.action(.relinquishOutput(try .init(basket: basket, output: outpoint)))
+            XCTAssertEqual(classifier.classify(relinquish, originator: originator).decision, .denied(expected), basket)
+            let list = WalletRequest.action(.listOutputs(try .init(basket: basket)))
+            XCTAssertEqual(classifier.classify(list, originator: originator).decision, .denied(expected), basket)
+            let create = WalletRequest.action(.createAction(try .init(
+                description: "insert",
+                outputs: [try .init(lockingScript: [0x51], satoshis: 1, outputDescription: "o", basket: basket)]
+            )))
+            XCTAssertEqual(classifier.classify(create, originator: originator).decision, .denied(expected), basket)
+        }
+
+        for (label, expected) in [
+            ("Admin x", PermissionPolicyRejection.reservedLabel("admin x")),
+            (" P btms x", .unsupportedPermissionScheme(kind: "label", scheme: "btms")),
+        ] {
+            let create = WalletRequest.action(.createAction(try .init(description: "label", labels: [label])))
+            XCTAssertEqual(classifier.classify(create, originator: originator).decision, .denied(expected), label)
+            let list = WalletRequest.action(.listActions(try .init(labels: [label])))
+            XCTAssertEqual(classifier.classify(list, originator: originator).decision, .denied(expected), label)
+        }
+    }
+
+    /// Prefixes are tested on UTF-8 bytes, as storage's TS reference does: a combining mark
+    /// after the prefix joins it into one character, which `hasPrefix` would not match.
+    func testPrefixesMatchWhenACombiningMarkFollows() throws {
+        let classifier = try makeClassifier()
+        let outpoint = try testOutpoint()
+        for (basket, expected) in [
+            ("p \u{301}color x", PermissionPolicyRejection.unsupportedPermissionScheme(kind: "basket", scheme: "\u{301}color")),
+            ("admin\u{301} x", .reservedBasket("admin\u{301} x")),
+        ] {
+            let request = WalletRequest.action(.relinquishOutput(try .init(basket: basket, output: outpoint)))
+            XCTAssertEqual(classifier.classify(request, originator: originator).decision, .denied(expected), basket)
+        }
+        let label = WalletRequest.action(.createAction(try .init(description: "label", labels: ["admin\u{301} x"])))
+        XCTAssertEqual(
+            classifier.classify(label, originator: originator).decision,
+            .denied(.reservedLabel("admin\u{301} x"))
+        )
+        let time = WalletRequest.action(.listActions(try .init(labels: ["action time from \u{301}5"])))
+        guard case .denied(.invalidActionTimeLabel) = classifier.classify(time, originator: originator).decision else {
+            return XCTFail("expected invalid time-label denial")
+        }
+    }
+
+    /// `balance <basket>` lists `<basket>`'s balance, so it is checked on `<basket>` and granted
+    /// under one spelling, whatever spaces or case the app used.
+    func testBalanceListingIsCheckedOnItsBasket() throws {
+        let classifier = try makeClassifier()
+        for (basket, expected) in [
+            ("balance default", PermissionPolicyRejection.reservedBasket("default")),
+            ("Balance  Admin x", .reservedBasket("admin x")),
+            ("balance p color x", .unsupportedPermissionScheme(kind: "basket", scheme: "color")),
+        ] {
+            let request = WalletRequest.action(.listOutputs(try .init(basket: basket)))
+            XCTAssertEqual(classifier.classify(request, originator: originator).decision, .denied(expected), basket)
+        }
+        for basket in ["balance tokens", " Balance  Tokens"] {
+            let request = WalletRequest.action(.listOutputs(try .init(basket: basket)))
+            let plan = try authorizationPlan(classifier.classify(request, originator: originator).decision)
+            guard case .basketAccess(let scope) = plan.requirements.single?.scope else {
+                return XCTFail("expected basket access for \(basket)")
+            }
+            XCTAssertEqual(scope.basket, "balance tokens", basket)
+        }
+    }
+
+    /// A grant is asked for and kept under the name storage uses, so `" Tokens"` and `"tokens"`
+    /// are one basket and one grant.
+    func testBasketAndLabelScopesUseTheNormalizedName() throws {
+        let classifier = try makeClassifier()
+        let list = WalletRequest.action(.listOutputs(try .init(basket: " Tokens")))
+        let basketPlan = try authorizationPlan(classifier.classify(list, originator: originator).decision)
+        guard case .basketAccess(let scope) = basketPlan.requirements.single?.scope else {
+            return XCTFail("expected basket access")
+        }
+        XCTAssertEqual(scope.basket, "tokens")
+
+        let labels = WalletRequest.action(.listActions(try .init(labels: ["Orders", "Action Time From 100"])))
+        let labelPlan = try authorizationPlan(classifier.classify(labels, originator: originator).decision)
+        let names = labelPlan.requirements.compactMap { requirement -> String? in
+            guard case .protocolAccess(let scope) = requirement.scope else { return nil }
+            return scope.protocolName
+        }
+        XCTAssertEqual(names, ["action label orders"])
+    }
+
     func testAdminOriginatorBypassesReservedNamespaces() throws {
         let classifier = try makeClassifier(admin: "wallet.example")
         let request = WalletRequest.action(.listOutputs(try .init(basket: "admin tokens")))
