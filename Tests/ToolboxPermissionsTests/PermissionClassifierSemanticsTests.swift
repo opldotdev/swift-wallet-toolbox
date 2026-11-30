@@ -234,18 +234,53 @@ final class PermissionClassifierSemanticsTests: XCTestCase {
         }
     }
 
+    /// `@bsv/wallet-toolbox` `src/sdk/types.ts`: every `listOutputs` special operation.
+    static let listOutputsSpecOps = [
+        "893b7646de0e1c9f741bd6e9169b76a8847ae34adef7bef1e6a285371206d2e8",
+        "284570a6213a74ba861c38b1cf790e1e400d9cf9324454b76ea98860b6031c1a",
+        "5a76fd430a311f8bc0553859061710a4475c19fed46e2ff95969aa918e612e57",
+        "a4979d28ced8581e9c1c92f1001cc7cb3aabf8ea32e10888ad898f0a509a3929",
+        "b9184a72141e6a4d3d148c67a6d0ad92864a4d85290579ea5bef8bd62eb01b6f",
+    ]
+
+    /// `@bsv/wallet-toolbox` `src/sdk/types.ts`: every `listActions` special operation.
+    static let listActionsSpecOps = [
+        "ac6b20a3bb320adafecd637b25c84b792ad828d3aa510d05dc841481f664277d",
+        "97d4eb1e49215e3374cc2c1939a7c43a55e95c7427bf2d45ed63e3b4e0c88153",
+    ]
+
+    func testSpecialOperationsAreAdminOnlyForOrdinaryApps() throws {
+        let classifier = try makeClassifier()
+        for specOp in Self.listOutputsSpecOps {
+            for basket in [specOp, " \(specOp.uppercased()) ", "balance \(specOp)"] {
+                let request = WalletRequest.action(.listOutputs(try .init(basket: basket)))
+                XCTAssertEqual(
+                    classifier.classify(request, originator: originator).decision,
+                    .denied(.reservedBasket(specOp)),
+                    basket
+                )
+            }
+        }
+        for specOp in Self.listActionsSpecOps {
+            for labels in [[specOp], ["orders", specOp.uppercased()], [specOp, "abort"]] {
+                let request = WalletRequest.action(.listActions(try .init(labels: labels)))
+                XCTAssertEqual(
+                    classifier.classify(request, originator: originator).decision,
+                    .denied(.reservedLabel(specOp)),
+                    "\(labels)"
+                )
+            }
+        }
+    }
+
     func testReservedAndUnsupportedNamespacesFailClosed() throws {
         let classifier = try makeClassifier()
         let outpoint = try testOutpoint()
         let basketCases: [(String, PermissionPolicyRejection)] = [
             ("default", .reservedBasket("default")),
             ("admin tokens", .reservedBasket("admin tokens")),
-            (
-                "b9184a72141e6a4d3d148c67a6d0ad92864a4d85290579ea5bef8bd62eb01b6f",
-                .reservedBasket("b9184a72141e6a4d3d148c67a6d0ad92864a4d85290579ea5bef8bd62eb01b6f")
-            ),
             ("p btms tokens", .unsupportedPermissionScheme(kind: "basket", scheme: "btms")),
-        ]
+        ] + Self.listOutputsSpecOps.map { ($0, .reservedBasket($0)) }
         for (basket, expected) in basketCases {
             let request = WalletRequest.action(.relinquishOutput(try .init(basket: basket, output: outpoint)))
             XCTAssertEqual(classifier.classify(request, originator: originator).decision, .denied(expected))
