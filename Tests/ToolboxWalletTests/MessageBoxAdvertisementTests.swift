@@ -361,6 +361,32 @@ final class MessageBoxAdvertisementTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(broadcasts.sent.isEmpty)
     }
 
+    /// The wallet broadcasts before the overlay submit, so anointing first asks SHIP whether any
+    /// host takes `tm_messagebox`; with none, it throws before the wallet is asked for anything.
+    func test_anointSpendsNothingWhenNoShipHostTakesTheTopic() async throws {
+        let wallet = AdvertisingWallet(keys: ProtoWallet(rootKey: try rootKey()), basket: [])
+        let ship = try ShipOverlay(hosts: [])
+        let facilitator = try SubmitFacilitator(answers: [:])
+        do {
+            _ = try await MessageBoxAdvertiser(resolver: ship, facilitator: facilitator).anoint(oneSat, using: wallet)
+            XCTFail("expected noInterestedHosts")
+        } catch MessageBoxAdvertisementError.noInterestedHosts {}
+        XCTAssertEqual(ship.queries, [#"{"topics":["tm_messagebox"]}"#])
+        XCTAssertTrue(wallet.created.isEmpty)
+        let submitted = await facilitator.submitted
+        XCTAssertTrue(submitted.isEmpty)
+
+        let broadcasts = Broadcasts()
+        let refused = MessageBoxAdvertiser(resolver: AdvertisementOverlay([]),
+            broadcast: { broadcasts.record($0) }, preflight: { false })
+        do {
+            _ = try await refused.anoint(oneSat, using: wallet)
+            XCTFail("expected noInterestedHosts")
+        } catch MessageBoxAdvertisementError.noInterestedHosts {}
+        XCTAssertTrue(wallet.created.isEmpty)
+        XCTAssertTrue(broadcasts.sent.isEmpty)
+    }
+
     func test_revokeSpendsTheAdvertisementAsTypeScriptDoes() async throws {
         let (listed, _) = try advertisementOutput(script(Vector.oneSatLock))
         let identity = try rootKey().publicKey

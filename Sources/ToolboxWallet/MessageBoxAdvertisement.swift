@@ -115,9 +115,12 @@ public struct MessageBoxAdvertiser: Sendable {
     static let basketLimit: UInt32 = 10_000
 
     typealias Broadcast = @Sendable (AtomicBEEF) async throws -> MessageBoxAdvertisementBroadcast
+    /// Whether some SHIP host takes `tm_messagebox`, asked before anything is spent.
+    typealias Preflight = @Sendable () async throws -> Bool
 
     private let resolver: any OverlayLookupResolving
     private let broadcast: Broadcast
+    private let preflight: Preflight
 
     /// As TS `networkPreset`: a testnet identity advertises on, and looks up from, testnet
     /// trackers only.
@@ -131,14 +134,28 @@ public struct MessageBoxAdvertiser: Sendable {
 
     /// Submits through `facilitator` to the SHIP hosts `resolver` finds for `tm_messagebox`.
     init(resolver: any OverlayLookupResolving, facilitator: any TopicFacilitator) {
-        self.init(resolver: resolver) { atomic in
+        self.init(resolver: resolver, broadcast: { atomic in
             try await MessageBoxAdvertiser.submit(atomic, resolver: resolver, facilitator: facilitator)
-        }
+        }, preflight: {
+            try await MessageBoxAdvertiser.topicBroadcaster(resolver: resolver, facilitator: facilitator)
+                .hasInterestedHosts()
+        })
     }
 
-    init(resolver: any OverlayLookupResolving, broadcast: @escaping Broadcast) {
+    init(resolver: any OverlayLookupResolving, broadcast: @escaping Broadcast,
+         preflight: @escaping Preflight = { true }) {
         self.resolver = resolver
         self.broadcast = broadcast
+        self.preflight = preflight
+    }
+
+    /// The broadcaster ``submit(_:resolver:facilitator:)`` sends through, so the preflight reads
+    /// SHIP exactly as the submit will.
+    static func topicBroadcaster(
+        resolver: any OverlayLookupResolving, facilitator: any TopicFacilitator
+    ) throws -> OverlayTopicBroadcaster {
+        try OverlayTopicBroadcaster(topics: [OverlayTopic(rawValue: Self.topic)],
+            facilitator: facilitator, resolver: resolver, beefLimits: StorageLimits.beef)
     }
 
     /// TS `TopicBroadcaster(['tm_messagebox'], { networkPreset }).broadcast`, through the SDK's
@@ -151,8 +168,7 @@ public struct MessageBoxAdvertiser: Sendable {
     static func submit(
         _ atomic: AtomicBEEF, resolver: any OverlayLookupResolving, facilitator: any TopicFacilitator
     ) async throws -> MessageBoxAdvertisementBroadcast {
-        let broadcaster = try OverlayTopicBroadcaster(topics: [OverlayTopic(rawValue: Self.topic)],
-            facilitator: facilitator, resolver: resolver, beefLimits: StorageLimits.beef)
+        let broadcaster = try topicBroadcaster(resolver: resolver, facilitator: facilitator)
         let report: OverlayBroadcastReport
         do {
             report = try await broadcaster.broadcastDetailed(atomic)
@@ -294,6 +310,13 @@ public struct MessageBoxAdvertiser: Sendable {
 
     func anoint(_ host: URL, using wallet: some MessageBoxAdvertisingWallet) async throws -> MessageBoxAdvertisementBroadcast {
         guard Self.advertisedText(host) != nil else { throw MessageBoxAdvertisementError.invalidHost }
+        // The wallet broadcasts before the overlay submit, so a topic no host takes would still
+        // cost the 1 satoshi and the fee. Ask SHIP first and spend nothing when no host takes it.
+        guard try await preflight() else {
+            ToolboxLog.error("ToolboxWallet.MessageBox", "no SHIP host advertises \(Self.topic); "
+                + "advertising \(host.absoluteString) was not attempted and nothing was spent")
+            throw MessageBoxAdvertisementError.noInterestedHosts
+        }
         let keys = wallet.advertisementKeys
         let identity = try await keys.getPublicKey(.init(selection: .identity)).publicKey
         let listed = try await advertisements(of: identity)
