@@ -40,7 +40,7 @@ let package = Package(
         // moves when we mean it to, which is also when we re-run conformance.
         .package(
             url: "https://github.com/opldotdev/swift-sdk.git",
-            revision: "bcfcce0286313ed64812be7a64ae62e17f3d06b9"
+            revision: "9a191f5f3979fcc60d9fd440b284f714ae26dab3"
         )
     ],
     targets: [
