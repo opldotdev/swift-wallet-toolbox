@@ -148,6 +148,23 @@ public actor MessageBoxLiveListener {
             Task { await self?.stop() }
         }
         do {
+            // Cancelling the caller at any point of startup ends the listener, the connect included.
+            return try await withTaskCancellationHandler {
+                try await connectAndJoin(stream)
+            } onCancel: {
+                Task { await self.end(CancellationError()) }
+            }
+        } catch {
+            await end(error)
+            throw error
+        }
+    }
+
+    private func connectAndJoin(
+        _ stream: AsyncStream<MessageBoxLiveMessage>
+    ) async throws -> AsyncStream<MessageBoxLiveMessage> {
+        do {
+            try requireRunning()
             let identity = try await wallet.getPublicKey(WalletGetPublicKeyRequest(selection: .identity)).publicKey
             try requireRunning()
             let identityHex = Hex.encode(identity.compressedBytes)
@@ -188,9 +205,6 @@ public actor MessageBoxLiveListener {
             try requireRunning()
             phase = .live
             return stream
-        } catch {
-            await end(error)
-            throw error
         }
     }
 
@@ -201,34 +215,33 @@ public actor MessageBoxLiveListener {
 
     // MARK: - Waiting on the server
 
-    /// Throws when ``stop()`` (or a failure) ended the listener while ``start()`` was suspended.
+    /// Throws when ``stop()`` (or a failure) ended the listener while ``start()`` was suspended,
+    /// or when the caller of ``start()`` was cancelled.
     private func requireRunning() throws {
         if case .ended = phase { throw MessageBoxLiveError.closed }
+        try Task.checkCancellation()
     }
 
     /// Runs `send` and waits until the phase it starts is answered, or `timeout` passes. The send
-    /// and the timeout can end only this wait; cancelling the caller ends the listener.
+    /// and the timeout can end only this wait.
     private func wait(_ send: @escaping @Sendable () async throws -> Void) async throws {
         waitID += 1
         let id = waitID
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                if case .ended = phase {
-                    continuation.resume(throwing: MessageBoxLiveError.closed)
-                    return
-                }
-                waiter = continuation
-                waiterTimeout = Task { [weak self, timeout] in
-                    try? await Task.sleep(for: timeout)
-                    guard !Task.isCancelled else { return }
-                    await self?.resume(throwing: MessageBoxLiveError.timedOut, wait: id)
-                }
-                waiterSend = Task {
-                    do { try await send() } catch { self.resume(throwing: error, wait: id) }
-                }
+        // start()'s cancellation handler ends the listener, which ends this wait too.
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            if case .ended = phase {
+                continuation.resume(throwing: MessageBoxLiveError.closed)
+                return
             }
-        } onCancel: {
-            Task { await self.end(CancellationError()) }
+            waiter = continuation
+            waiterTimeout = Task { [weak self, timeout] in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                await self?.resume(throwing: MessageBoxLiveError.timedOut, wait: id)
+            }
+            waiterSend = Task {
+                do { try await send() } catch { self.resume(throwing: error, wait: id) }
+            }
         }
     }
 
@@ -237,6 +250,8 @@ public actor MessageBoxLiveListener {
         if let wait, wait != waitID { return }
         waiterTimeout?.cancel()
         waiterTimeout = nil
+        // Settled: a send still in flight for this wait has nothing left to do.
+        waiterSend?.cancel()
         waiterSend = nil
         guard let waiter else { return }
         self.waiter = nil

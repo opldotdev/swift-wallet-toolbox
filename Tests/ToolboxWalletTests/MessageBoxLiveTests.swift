@@ -276,6 +276,28 @@ final class MessageBoxLiveTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(sent, 0, "nothing goes out after the stop")
     }
 
+    func test_cancellingStartWhileConnectingClosesTheSocket() async throws {
+        let socket = HeldSocket()
+        let listener = MessageBoxLiveListener(
+            wallet: ProtoWallet(rootKey: try key(1)), socket: socket, messageBoxes: ["payment_inbox"])
+        let starting = Task { try await listener.start() }
+        await socket.waitForConnect()
+        starting.cancel()
+        for _ in 0..<100 {
+            if await socket.disconnected { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await socket.releaseConnect()
+        do {
+            _ = try await starting.value
+            XCTFail("a cancelled start throws")
+        } catch {}
+        let disconnected = await socket.disconnected
+        XCTAssertTrue(disconnected, "cancelling during connect closes the socket")
+        let sent = await socket.sent
+        XCTAssertEqual(sent, 0)
+    }
+
     func test_aHandshakeTheServerStartsEndsTheConnection() async throws {
         let client = try key(1), server = FakeLiveServer(key: try key(9))
         let listener = MessageBoxLiveListener(
