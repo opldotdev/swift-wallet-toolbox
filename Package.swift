@@ -33,7 +33,9 @@ let package = Package(
         .visionOS(.v1),
     ],
     products: [
-        .library(name: "WalletToolbox", targets: ["WalletToolbox"])
+        .library(name: "WalletToolbox", targets: ["WalletToolbox"]),
+        // Kept out of the umbrella so only an application that listens live takes Socket.IO.
+        .library(name: "ToolboxMessageBoxSocketIO", targets: ["ToolboxMessageBoxSocketIO"]),
     ] + publicModules.map { .library(name: $0, targets: [$0]) },
     dependencies: [
         // Pinned to a revision rather than a branch: CI must build the same bytes twice. The pin
@@ -41,9 +43,23 @@ let package = Package(
         .package(
             url: "https://github.com/opldotdev/swift-sdk.git",
             revision: "9a191f5f3979fcc60d9fd440b284f714ae26dab3"
-        )
+        ),
+        // The Socket.IO client for live MessageBox delivery. Apple platforms only: it runs on
+        // Starscream and Foundation's networking, so on Linux the adapter target builds empty.
+        .package(url: "https://github.com/socketio/socket.io-client-swift.git", from: "16.1.1"),
     ],
     targets: [
+        // `MessageBoxLiveSocket` over Socket.IO, for `MessageBoxLiveListener`.
+        .target(
+            name: "ToolboxMessageBoxSocketIO",
+            dependencies: [
+                "ToolboxWallet",
+                .product(
+                    name: "SocketIO", package: "socket.io-client-swift",
+                    condition: .when(platforms: [.macOS, .macCatalyst, .iOS, .tvOS, .watchOS, .visionOS])
+                ),
+            ]
+        ),
         .target(
             name: "WalletToolbox",
             dependencies: publicModules.map { .target(name: $0) }
