@@ -56,7 +56,7 @@ let package = Package(
                 "ToolboxWallet",
                 .product(
                     name: "SocketIO", package: "socket.io-client-swift",
-                    condition: .when(platforms: [.macOS, .iOS, .tvOS, .watchOS, .visionOS])
+                    condition: .when(platforms: [.macOS, .macCatalyst, .iOS, .tvOS, .watchOS, .visionOS])
                 ),
             ]
         ),
