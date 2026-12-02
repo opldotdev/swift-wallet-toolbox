@@ -255,4 +255,94 @@ final class MessageBoxLiveTests: XCTestCase, @unchecked Sendable {
             XCTFail("no boxes throws")
         } catch {}
     }
+
+    func test_stopWhileConnectingEndsStartAndClosesTheSocket() async throws {
+        let socket = HeldSocket()
+        let listener = MessageBoxLiveListener(
+            wallet: ProtoWallet(rootKey: try key(1)), socket: socket, messageBoxes: ["payment_inbox"])
+        let starting = Task { try await listener.start() }
+        await socket.waitForConnect()
+        await listener.stop()
+        await socket.releaseConnect()
+        do {
+            _ = try await starting.value
+            XCTFail("a start the listener was stopped during throws")
+        } catch let error as MessageBoxLiveError {
+            XCTAssertEqual(error, .closed)
+        }
+        let disconnected = await socket.disconnected
+        XCTAssertTrue(disconnected)
+        let sent = await socket.sent
+        XCTAssertEqual(sent, 0, "nothing goes out after the stop")
+    }
+
+    func test_aHandshakeTheServerStartsEndsTheConnection() async throws {
+        let client = try key(1), server = FakeLiveServer(key: try key(9))
+        let listener = MessageBoxLiveListener(
+            wallet: ProtoWallet(rootKey: client), socket: server, messageBoxes: ["payment_inbox"])
+        let stream = try await listener.start()
+        // A second session, opened by the server's side, is not answered.
+        let other = PeerAuthenticator(wallet: ProtoWallet(rootKey: try key(9)))
+        let (_, actions) = try await other.beginAuthentication()
+        guard case .send(let request) = try XCTUnwrap(actions.first) else { return XCTFail("a handshake is sent") }
+        await server.pushRaw(try AuthMessageCodec.encode(request))
+        var iterator = stream.makeAsyncIterator()
+        let next = await iterator.next()
+        XCTAssertNil(next)
+        let disconnected = await server.disconnected
+        XCTAssertTrue(disconnected)
+    }
+
+    func test_cancellingTheStreamClosesTheSocket() async throws {
+        let server = FakeLiveServer(key: try key(9))
+        let listener = MessageBoxLiveListener(
+            wallet: ProtoWallet(rootKey: try key(1)), socket: server, messageBoxes: ["payment_inbox"])
+        let stream = try await listener.start()
+        let consumer = Task { for await _ in stream {} }
+        consumer.cancel()
+        _ = await consumer.value
+        for _ in 0..<100 {
+            if await server.disconnected { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let disconnected = await server.disconnected
+        XCTAssertTrue(disconnected)
+    }
+}
+
+/// A socket whose ``connect()`` waits until the test releases it.
+private actor HeldSocket: MessageBoxLiveSocket {
+    nonisolated let authMessages: AsyncStream<[UInt8]>
+    private let input: AsyncStream<[UInt8]>.Continuation
+    private var connecting: CheckedContinuation<Void, Never>?
+    private var connectStarted: CheckedContinuation<Void, Never>?
+    private var connectCalled = false
+    private(set) var disconnected = false
+    private(set) var sent = 0
+
+    init() { (authMessages, input) = AsyncStream<[UInt8]>.makeStream() }
+
+    func connect() async throws {
+        connectCalled = true
+        connectStarted?.resume()
+        connectStarted = nil
+        await withCheckedContinuation { connecting = $0 }
+    }
+
+    func waitForConnect() async {
+        if connectCalled { return }
+        await withCheckedContinuation { connectStarted = $0 }
+    }
+
+    func releaseConnect() {
+        connecting?.resume()
+        connecting = nil
+    }
+
+    func sendAuthMessage(_ json: [UInt8]) async throws { sent += 1 }
+
+    func disconnect() async {
+        disconnected = true
+        input.finish()
+    }
 }

@@ -19,6 +19,9 @@ public final class MessageBoxSocketIO: MessageBoxLiveSocket, @unchecked Sendable
     private let socket: SocketIOClient
     private let connectTimeout: Double
     private var opening: CheckedContinuation<Void, any Error>?
+    /// One connection per instance: set by the first ``connect()``, and by ``disconnect()``.
+    private var used = false
+    private var closed = false
 
     /// `host` is the MessageBox server's URL, as ``MessageBoxClient`` takes it.
     public init(host: URL, connectTimeout: Duration = .seconds(15)) throws {
@@ -44,7 +47,15 @@ public final class MessageBoxSocketIO: MessageBoxLiveSocket, @unchecked Sendable
         self.connectTimeout = Double(seconds.seconds) + Double(seconds.attoseconds) / 1e18
         socket.on(clientEvent: .connect) { [weak self] _, _ in self?.opened(nil) }
         socket.on(clientEvent: .error) { [weak self] data, _ in
-            self?.opened(MessageBoxSocketIOError.connectFailed(String(describing: data.first ?? "unknown error")))
+            guard let self else { return }
+            let reason = String(describing: data.first ?? "unknown error")
+            if self.opening != nil {
+                self.opened(MessageBoxSocketIOError.connectFailed(reason))
+            } else {
+                // An error once open ends the connection, so the listener ends now rather than
+                // waiting out its timeout.
+                self.close()
+            }
         }
         socket.on(clientEvent: .disconnect) { [weak self] _, _ in
             self?.opened(MessageBoxSocketIOError.connectFailed("disconnected"))
@@ -62,6 +73,11 @@ public final class MessageBoxSocketIO: MessageBoxLiveSocket, @unchecked Sendable
     public func connect() async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             queue.async { [self] in
+                guard !used, !closed else {
+                    continuation.resume(throwing: MessageBoxSocketIOError.connectFailed("already used"))
+                    return
+                }
+                used = true
                 opening = continuation
                 socket.connect(timeoutAfter: connectTimeout) { [weak self] in
                     self?.opened(MessageBoxSocketIOError.connectFailed("timed out"))
@@ -81,12 +97,26 @@ public final class MessageBoxSocketIO: MessageBoxLiveSocket, @unchecked Sendable
         }
     }
 
+    /// Closes the connection, and returns once it is closed.
     public func disconnect() async {
-        queue.async { [self] in
-            socket.disconnect()
-            manager.disconnect()
-            continuation.finish()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                close()
+                done.resume()
+            }
         }
+    }
+
+    /// On `queue`: ends a pending open, drops the handlers, closes the socket and finishes
+    /// ``authMessages``. Later calls do nothing.
+    private func close() {
+        guard !closed else { return }
+        closed = true
+        opened(MessageBoxSocketIOError.connectFailed("closed"))
+        socket.removeAllHandlers()
+        socket.disconnect()
+        manager.disconnect()
+        continuation.finish()
     }
 
     /// Ends a pending ``connect()``: with nothing when the socket opened, else with the error.

@@ -82,6 +82,7 @@ public enum MessageBoxLiveError: Error, LocalizedError, Sendable, Equatable {
 public actor MessageBoxLiveListener {
     private enum Phase {
         case idle
+        case connecting
         case handshaking
         case identifying
         case joining
@@ -107,6 +108,9 @@ public actor MessageBoxLiveListener {
     /// The step of ``start()`` waiting on the server: the handshake, then `authenticationSuccess`.
     private var waiter: CheckedContinuation<Void, any Error>?
     private var waiterTimeout: Task<Void, Never>?
+    /// Which wait `waiter` belongs to, so a late answer to an earlier step cannot end a later one.
+    private var waitID = 0
+    private var waiterSend: Task<Void, Never>?
     private var reader: Task<Void, Never>?
     private var output: AsyncStream<MessageBoxLiveMessage>.Continuation?
 
@@ -134,12 +138,21 @@ public actor MessageBoxLiveListener {
         guard case .idle = phase else { throw MessageBoxLiveError.alreadyStarted }
         guard !messageBoxes.isEmpty else { throw MessageBoxError.invalidMessage }
         for box in messageBoxes { try MessageBoxClient.requireBoxName(box) }
+        // Claimed before the first suspension, so a second start() or a stop() sees it.
+        phase = .connecting
         let (stream, continuation) = AsyncStream<MessageBoxLiveMessage>.makeStream()
         output = continuation
+        continuation.onTermination = { [weak self] termination in
+            // The consumer stopped listening: nothing should keep reading the socket.
+            guard case .cancelled = termination else { return }
+            Task { await self?.stop() }
+        }
         do {
             let identity = try await wallet.getPublicKey(WalletGetPublicKeyRequest(selection: .identity)).publicKey
+            try requireRunning()
             let identityHex = Hex.encode(identity.compressedBytes)
             try await socket.connect()
+            try requireRunning()
             phase = .handshaking
             let messages = socket.authMessages
             reader = Task { [weak self] in
@@ -150,10 +163,12 @@ public actor MessageBoxLiveListener {
                 await self?.end(MessageBoxLiveError.closed)
             }
             let (id, actions) = try await authenticator.beginAuthentication()
+            try requireRunning()
             sessionID = id
             try await wait {
                 try await self.perform(actions)
             }
+            try requireRunning()
             phase = .identifying
             if serverAccepted {
                 try await emit("authenticated", data: ["identityKey": identityHex])
@@ -162,6 +177,7 @@ public actor MessageBoxLiveListener {
                     try await self.emit("authenticated", data: ["identityKey": identityHex])
                 }
             }
+            try requireRunning()
             phase = .joining
             let joins = messageBoxes.map { "\(identityHex)-\($0)" }
             for (box, room) in zip(messageBoxes, joins) { rooms["sendMessage-\(room)"] = box }
@@ -169,6 +185,7 @@ public actor MessageBoxLiveListener {
             try await wait {
                 for room in joins { try await self.emit("joinRoom", data: room) }
             }
+            try requireRunning()
             phase = .live
             return stream
         } catch {
@@ -184,24 +201,43 @@ public actor MessageBoxLiveListener {
 
     // MARK: - Waiting on the server
 
-    /// Runs `send` and waits until the phase it starts is answered, or `timeout` passes.
+    /// Throws when ``stop()`` (or a failure) ended the listener while ``start()`` was suspended.
+    private func requireRunning() throws {
+        if case .ended = phase { throw MessageBoxLiveError.closed }
+    }
+
+    /// Runs `send` and waits until the phase it starts is answered, or `timeout` passes. The send
+    /// and the timeout can end only this wait; cancelling the caller ends the listener.
     private func wait(_ send: @escaping @Sendable () async throws -> Void) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            waiter = continuation
-            waiterTimeout = Task { [weak self, timeout] in
-                try? await Task.sleep(for: timeout)
-                guard !Task.isCancelled else { return }
-                await self?.resume(throwing: MessageBoxLiveError.timedOut)
+        waitID += 1
+        let id = waitID
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if case .ended = phase {
+                    continuation.resume(throwing: MessageBoxLiveError.closed)
+                    return
+                }
+                waiter = continuation
+                waiterTimeout = Task { [weak self, timeout] in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    await self?.resume(throwing: MessageBoxLiveError.timedOut, wait: id)
+                }
+                waiterSend = Task {
+                    do { try await send() } catch { self.resume(throwing: error, wait: id) }
+                }
             }
-            Task {
-                do { try await send() } catch { self.resume(throwing: error) }
-            }
+        } onCancel: {
+            Task { await self.end(CancellationError()) }
         }
     }
 
-    private func resume(throwing error: (any Error)?) {
+    /// Ends the current wait. `wait` names the wait an answer belongs to; a stale one is ignored.
+    private func resume(throwing error: (any Error)?, wait: Int? = nil) {
+        if let wait, wait != waitID { return }
         waiterTimeout?.cancel()
         waiterTimeout = nil
+        waiterSend = nil
         guard let waiter else { return }
         self.waiter = nil
         if let error { waiter.resume(throwing: error) } else { waiter.resume() }
@@ -213,6 +249,11 @@ public actor MessageBoxLiveListener {
         guard phase != .ended else { return }
         do {
             let message = try AuthMessageCodec.decode(json)
+            // The listener starts the one session it uses; a handshake the server starts would
+            // open a second one, so it is not answered.
+            guard message.messageType != .initialRequest else {
+                throw MessageBoxLiveError.closed
+            }
             let actions = try await authenticator.receive(message)
             try await perform(actions)
             if case .handshaking = phase, let sessionID,
@@ -233,6 +274,8 @@ public actor MessageBoxLiveListener {
             case .send(let message):
                 try await socket.sendAuthMessage(AuthMessageCodec.encode(message))
             case .deliver(let received):
+                // Only the session this listener opened speaks for the server.
+                guard received.sessionID == sessionID else { break }
                 event(received.payload)
             case .certificateRequest, .certificateResponse:
                 // A MessageBox server asks for no certificates and sends none.
@@ -294,6 +337,8 @@ public actor MessageBoxLiveListener {
         phase = .ended
         if let error { log("closing: \(error.localizedDescription)") }
         resume(throwing: error ?? MessageBoxLiveError.closed)
+        waiterSend?.cancel()
+        waiterSend = nil
         reader?.cancel()
         reader = nil
         if let sessionID { await authenticator.close(sessionID) }
