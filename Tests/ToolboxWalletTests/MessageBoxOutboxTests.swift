@@ -811,6 +811,13 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(stored.first?.host.absoluteString, "https://testnet-box.example/mb")
     }
 
+    func testCertificateDestinationRefusesPrivateHosts() throws {
+        let key = try recipient()
+        for host in ["https://localhost/mb", "https://box.internal/mb", "https://[::1]/mb", "https://10.0.0.1/mb"] {
+            XCTAssertThrowsError(try MessageBoxVerifiedDestination(identityKey: key, certificateMessageBox: URL(string: host)!), host)
+        }
+    }
+
     func test_verifiedHandleDestinationTakesPrecedenceOverSignedOverlayAdvertisement() async throws {
         let directory = directory()
         defer { try? FileManager.default.removeItem(at: directory) }

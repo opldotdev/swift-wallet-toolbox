@@ -15,7 +15,11 @@ public struct MessageBoxVerifiedDestination: Sendable {
 
     public init(identityKey: PublicKey, certificateMessageBox: URL) throws {
         self.identityKey = identityKey
-        host = try MessageBoxHost.configured(certificateMessageBox.absoluteString)
+        // A certificate's box is a public host, held to the same rules as an advertised one.
+        guard let host = MessageBoxHost.advertised(certificateMessageBox.absoluteString) else {
+            throw MessageBoxError.invalidHost
+        }
+        self.host = host
     }
 }
 
