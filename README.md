@@ -99,24 +99,23 @@ output and have the wallet sign it. This is advisory GHSA-36f9-7rg5-cpf8 in the 
 `ToolboxWallet` includes the HTTP PeerPay sending path from
 [`@bsv/message-box-client`](https://github.com/bsv-blockchain/ts-stack/tree/main/packages/messaging/message-box-client).
 It reuses SDK cryptography and overlay lookup, authenticated HTTP, and BRC-29 payments.
-Applications supply the default server; recipient `ls_messagebox` advertisements take precedence.
+The recipient's host is the one its signed `ls_messagebox` advertisement names. There is no
+default server. A complete lookup with no valid advertisement throws
+`MessageBoxError.recipientHasNoHost`. An incomplete lookup reports the discovery failure.
 
 ```swift
 let outbox = MessageBoxOutbox(directory: applicationSupport.appendingPathComponent("MessageBoxOutbox"))
 let txid = try await outbox.send(
     wallet: wallet, to: recipientIdentityKey, satoshis: 1_000,
-    description: "PeerPay payment", fallbackHost: configuredMessageBoxURL
+    description: "PeerPay payment"
 )
 ```
 
-`MessageBoxOutbox(directory:)` finds advertisements on mainnet trackers. A testnet wallet passes
-its network, as `networkPreset: 'testnet'` does in the reference `MessageBoxClient`:
-
-```swift
-let outbox = MessageBoxOutbox(directory: outboxDirectory, network: .testnet)
-```
-
-`init(directory:discovery:)` takes a prebuilt `MessageBoxDiscovery` instead.
+`MessageBoxOutbox(directory:)` selects overlay trackers from the wallet's storage chain.
+An explicit network or prebuilt `MessageBoxDiscovery` must match that chain.
+For a BRC-169 payment, use the accounts host from the manifest to resolve and verify the handle
+certificate. Pass its identity key and messagebox as a `MessageBoxVerifiedDestination` to the
+same `send(wallet:to:satoshis:description:)` method.
 
 Keep one outbox instance per directory. Signed BEEF and the encrypted delivery envelope are
 saved, and offered to the recipient's server, before broadcast. A server that refuses the
@@ -125,8 +124,10 @@ a block, a fee, another 4xx) leaves nothing on chain: the funded action is abort
 `@1sat/actions` keeps a handle payment `noSend` until it is delivered. On
 `MessageBoxOutboxError.notDelivered`, use `outbox.retry(wallet:recipient:)`, not another `send`:
 retry reuses the saved transaction and message ID, including after an app restart, and reads a
-server's `ERR_DUPLICATE_MESSAGE` for that ID as delivered. A saved payment blocks only another
-payment to the same recipient.
+server's `ERR_DUPLICATE_MESSAGE` for that ID as delivered. A saved payment blocks another
+payment to the same recipient and can only be retried with storage on its own chain. For a legacy
+record, retry checks that connected storage owns the payment and resolves a fresh advertisement
+before using the saved envelope.
 
 Each saved payment records how far delivery got (`MessageBoxDelivery`), saved as offered before
 every request leaves. A payment offered to a server is never aborted, because the recipient can
@@ -148,8 +149,9 @@ pay delivery fees. Configured endpoints must use HTTPS.
 
 ### Advertising the receiving host
 
-A sender looks the recipient up in `ls_messagebox` and, finding nothing, delivers to its own
-default host. `MessageBoxAdvertiser` publishes the host a wallet reads, as the reference
+Identity-key delivery requires a valid recipient-signed advertisement in `ls_messagebox`
+and fails when no valid advertisement is found. `MessageBoxAdvertiser` publishes the host a wallet
+reads, as the reference
 `MessageBoxClient.anointHost`, `revokeHostAdvertisement` and `queryAdvertisements` do:
 
 ```swift

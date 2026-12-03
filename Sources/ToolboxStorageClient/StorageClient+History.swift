@@ -21,6 +21,36 @@ extension StorageClient {
         return try Self.decodeActions(result)
     }
 
+    /// Checks legacy outbox ownership without broadcasting. Read raw listActions rows so an
+    /// unsigned action can still be identified by its storage-issued BRC-153 reference label.
+    package func ownsLegacyPeerPayAction(_ auth: AuthID, txid: String, reference: String) async throws -> Bool {
+        let referenceLabel = "reference " + Hex.encode(try WalletBase64Data(base64: reference).bytes)
+        let limit: UInt32 = 100
+        var offset: UInt32 = 0
+        while true {
+            try Task.checkCancellation()
+            let request = try WalletListActionsRequest(labels: ["peerpay"], includeLabels: true,
+                pagination: WalletPagination(limit: limit, offset: offset))
+            let result = try await call("listActions",
+                rawParams: [Self.authJSON(auth), try Self.listActionsArguments(request)])
+            guard let rows = result["actions"]?.arrayValue,
+                  let count = result["totalActions"]?.intValue, let total = UInt32(exactly: count),
+                  rows.count <= limit else {
+                throw StorageClientError.unreadableResponse(method: "listActions")
+            }
+            if rows.contains(where: { row in
+                guard row["isOutgoing"]?.boolValue == true else { return false }
+                if row["txid"]?.stringValue == txid { return true }
+                return row["txid"]?.stringValue == "" && row["status"]?.stringValue == "unsigned"
+                    && row["labels"]?.arrayValue?.contains(.string(referenceLabel)) == true
+            }) { return true }
+            let next = UInt64(offset) + UInt64(rows.count)
+            guard next < total else { return false }
+            guard !rows.isEmpty else { throw StorageClientError.unreadableResponse(method: "listActions") }
+            offset = UInt32(next)
+        }
+    }
+
     /// `ValidListActionsArgs`, member for member as `validateListActionsArgs` builds it.
     ///
     /// Storage reads these without validating them again: an omitted `limit` or `offset` reached

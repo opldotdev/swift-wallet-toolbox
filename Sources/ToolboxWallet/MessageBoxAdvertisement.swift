@@ -93,9 +93,8 @@ extension RemoteWallet: MessageBoxAdvertisingWallet {
 /// Advertises the MessageBox host an identity receives at, as `@bsv/message-box-client`
 /// `MessageBoxClient.anointHost`, `revokeHostAdvertisement` and `queryAdvertisements` do.
 ///
-/// A sender's `resolveHostForRecipient` looks the recipient up in `ls_messagebox` and, finding
-/// nothing, delivers to its own default host. Advertising the host this wallet reads is what
-/// makes other wallets deliver there.
+/// Identity-key delivery requires a valid recipient-signed advertisement in `ls_messagebox`
+/// and fails when no valid advertisement is found.
 ///
 /// The advertisement is a 1-satoshi PushDrop output in the `overlay advertisements` basket:
 /// `[identity key, host UTF-8, signature]`, locked by the key derived under

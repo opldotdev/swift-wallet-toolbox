@@ -16,6 +16,11 @@ private struct AdvertisementResolver: OverlayLookupResolving {
     }
 }
 
+private struct FailingResolver: OverlayLookupResolving {
+    struct Failure: Error {}
+    func resolve(_ question: LookupQuestion) async throws -> LookupAnswer { throw Failure() }
+}
+
 /// Records which hosts the resolver asks, and answers every lookup with no outputs.
 private actor RecordingFacilitator: LookupFacilitator {
     var services: [String] = []
@@ -47,23 +52,31 @@ final class MessageBoxDiscoveryTests: XCTestCase, @unchecked Sendable {
         try item(PushDrop.lockingScript(fields: [identity.compressedBytes, Array(host.utf8)],
             publicKey: key(1), lockPosition: .beforeCompatibility))
     }
-    func test_typescriptPushDropAdvertisementOverridesConfiguredFallback() async throws {
+    func test_typescriptPushDropAdvertisementNamesTheHost() async throws {
         let recipient = try key(2)
         let item = try await advertisement(host: "https://recipient.example/mb", signer: 2)
         let resolver = AdvertisementResolver(answer: try LookupAnswer(outputList: [item]))
-        let host = try await MessageBoxDiscovery(resolver: resolver).host(for: recipient,
-            fallback: URL(string: "https://default.example")!)
+        let host = try await MessageBoxDiscovery(resolver: resolver).host(for: recipient)
         XCTAssertEqual(host.absoluteString, "https://recipient.example/mb")
     }
-    func test_unsafeOrWrongIdentityAdvertisementFallsBack() async throws {
+    func test_unsafeOrWrongIdentityAdvertisementLeavesNoHost() async throws {
         let recipient = try key(2)
         for item in [try unsigned(host: "http://unsafe.example", identity: recipient),
             try await advertisement(host: "https://wrong.example", signer: 3)] {
             let resolver = AdvertisementResolver(answer: try LookupAnswer(outputList: [item]))
-            let host = try await MessageBoxDiscovery(resolver: resolver).host(for: recipient,
-                fallback: URL(string: "https://default.example")!)
-            XCTAssertEqual(host.host, "default.example")
+            do {
+                _ = try await MessageBoxDiscovery(resolver: resolver).host(for: recipient)
+                XCTFail("No advertisement the recipient signed means no host")
+            } catch MessageBoxError.recipientHasNoHost {}
         }
+    }
+
+    /// A lookup that fails is reported, never replaced by a default host.
+    func test_aFailedLookupThrows() async throws {
+        do {
+            _ = try await MessageBoxDiscovery(resolver: FailingResolver()).host(for: key(2))
+            XCTFail("A failed lookup must throw")
+        } catch is FailingResolver.Failure {}
     }
 
     /// As TS 2.7.0: an advertisement the recipient did not sign is skipped, whether it carries no
@@ -79,14 +92,14 @@ final class MessageBoxDiscoveryTests: XCTestCase, @unchecked Sendable {
         let noSignature = try unsigned(host: "https://attacker.example", identity: recipient)
         let genuine = try item(signed)
         let resolver = AdvertisementResolver(answer: try LookupAnswer(outputList: [tampered, noSignature, genuine]))
-        let host = try await MessageBoxDiscovery(resolver: resolver).host(for: recipient,
-            fallback: URL(string: "https://default.example")!)
+        let host = try await MessageBoxDiscovery(resolver: resolver).host(for: recipient)
         XCTAssertEqual(host.absoluteString, "https://recipient.example")
 
         let forgedOnly = AdvertisementResolver(answer: try LookupAnswer(outputList: [tampered, noSignature]))
-        let fallback = try await MessageBoxDiscovery(resolver: forgedOnly).host(for: recipient,
-            fallback: URL(string: "https://default.example")!)
-        XCTAssertEqual(fallback.host, "default.example")
+        do {
+            _ = try await MessageBoxDiscovery(resolver: forgedOnly).host(for: recipient)
+            XCTFail("Forged advertisements give no host")
+        } catch MessageBoxError.recipientHasNoHost {}
     }
 
     func test_trackersMatchTypeScriptNetworkPresets() {
@@ -97,11 +110,12 @@ final class MessageBoxDiscoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertNoThrow(try MessageBoxDiscovery(network: .testnet))
     }
 
-    func test_testnetDiscoveryAsksOnlyTestnetTrackersThenFallsBack() async throws {
+    func test_testnetDiscoveryAsksOnlyTestnetTrackers() async throws {
         let facilitator = RecordingFacilitator()
-        let host = try await MessageBoxDiscovery(network: .testnet, facilitator: facilitator)
-            .host(for: key(2), fallback: URL(string: "https://default.example")!)
-        XCTAssertEqual(host.host, "default.example")
+        do {
+            _ = try await MessageBoxDiscovery(network: .testnet, facilitator: facilitator).host(for: key(2))
+            XCTFail("No tracker names a host, so the lookup must fail")
+        } catch OverlayPolicyError.noCompetentHosts {}
         let hosts = await facilitator.hosts, services = await facilitator.services
         XCTAssertFalse(hosts.isEmpty)
         XCTAssertEqual(Set(hosts), ["https://testnet-users.bapp.dev"])
@@ -110,8 +124,7 @@ final class MessageBoxDiscoveryTests: XCTestCase, @unchecked Sendable {
 
     func test_mainnetDiscoveryAsksOnlyMainnetTrackers() async throws {
         let facilitator = RecordingFacilitator()
-        _ = try await MessageBoxDiscovery(network: .mainnet, facilitator: facilitator)
-            .host(for: key(2), fallback: URL(string: "https://default.example")!)
+        _ = try? await MessageBoxDiscovery(network: .mainnet, facilitator: facilitator).host(for: key(2))
         let hosts = await facilitator.hosts
         XCTAssertEqual(Set(hosts), Set(MessageBoxDiscovery.mainnetSLAPTrackers))
     }

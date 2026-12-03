@@ -68,6 +68,26 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(decoded.actions[0].status, .completed)
     }
 
+    func test_legacyPeerPayOwnershipUsesReadOnlyOutgoingTxidOrUnsignedReference() async throws {
+        let txid = String(repeating: "12", count: 32)
+        let rows: [(String, Bool)] = [
+            (#"{"txid":"\#(txid)","isOutgoing":true,"status":"completed"}"#, true),
+            (#"{"txid":"","isOutgoing":true,"status":"unsigned","labels":["reference 0102"]}"#, true),
+            (#"{"txid":"\#(txid)","isOutgoing":false,"status":"completed"}"#, false),
+            (#"{"txid":"","isOutgoing":true,"status":"unsigned","labels":["reference 0304"]}"#, false),
+        ]
+        for (row, expected) in rows {
+            let transport = RecordingTransport(result: #"{"totalActions":1,"actions":[\#(row)]}"#)
+            let client = StorageClient(endpoint: URL(string: "https://storage.example")!, transport: transport)
+            let ownsPayment = try await client.ownsLegacyPeerPayAction(
+                AuthID(identityKey: "02aa", userID: 7), txid: txid, reference: "AQI=")
+            XCTAssertEqual(ownsPayment, expected, row)
+            let request = try await transport.envelope()
+            XCTAssertEqual(request["method"]?.stringValue, "listActions")
+            XCTAssertEqual(request["params"]?.arrayValue?[1]["labels"]?.arrayValue, [.string("peerpay")])
+        }
+    }
+
     func test_everyListActionsArgumentIsForwardedIncludingExplicitFalse() async throws {
         let transport = RecordingTransport()
         let client = StorageClient(

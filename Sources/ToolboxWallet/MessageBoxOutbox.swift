@@ -8,6 +8,21 @@ import ToolboxAuth
 import ToolboxCore
 import ToolboxStorage
 
+/// The identity and messagebox from a handle certificate verified by the caller's BRC-169 layer.
+public struct MessageBoxVerifiedDestination: Sendable {
+    public let identityKey: PublicKey
+    public let host: URL
+
+    public init(identityKey: PublicKey, certificateMessageBox: URL) throws {
+        self.identityKey = identityKey
+        // A certificate's box is a public host, held to the same rules as an advertised one.
+        guard let host = MessageBoxHost.advertised(certificateMessageBox.absoluteString) else {
+            throw MessageBoxError.invalidHost
+        }
+        self.host = host
+    }
+}
+
 /// Durable PeerPay delivery, one saved payment per sender and recipient.
 ///
 /// The payment is offered to the recipient's MessageBox before it is broadcast, as `@1sat/actions`
@@ -29,14 +44,15 @@ import ToolboxStorage
 /// forgotten.
 public actor MessageBoxOutbox {
     private let directory: URL
-    private let resolveHost: @Sendable (PublicKey, URL) async throws -> URL
+    private let network: BitcoinNetwork?
+    private let resolveHost: @Sendable (PublicKey, BitcoinNetwork) async throws -> URL
     private let makeClient: @Sendable (URL, ProtoWallet) throws -> MessageBoxClient
     private var active: Set<String> = []
 
-    /// Looks up recipients' hosts on mainnet trackers. A testnet wallet uses
-    /// `init(directory:network:)` with `.testnet`.
+    /// Looks up recipients' hosts on the connected wallet's storage chain.
     public init(directory: URL) {
-        self.init(directory: directory, network: .mainnet)
+        self.init(directory: directory, network: nil, facilitator: nil,
+            makeClient: { try MessageBoxClient(host: $0, wallet: $1) })
     }
 
     /// Looks up recipients' hosts on `network`'s SLAP trackers, which must match the wallet's
@@ -47,14 +63,14 @@ public actor MessageBoxOutbox {
     }
 
     /// Test seam: `facilitator` replaces the HTTPS lookup transport.
-    init(directory: URL, network: BitcoinNetwork, facilitator: (any LookupFacilitator)?,
+    init(directory: URL, network: BitcoinNetwork?, facilitator: (any LookupFacilitator)?,
         makeClient: @escaping @Sendable (URL, ProtoWallet) throws -> MessageBoxClient) {
-        self.init(directory: directory,
-            resolveHost: { recipient, fallback in
+        self.init(directory: directory, network: network,
+            resolveHost: { recipient, network in
                 let discovery = try facilitator.map {
                     try MessageBoxDiscovery(network: network, facilitator: $0)
                 } ?? MessageBoxDiscovery(network: network)
-                return try await discovery.host(for: recipient, fallback: fallback)
+                return try await discovery.host(for: recipient)
             },
             makeClient: makeClient)
     }
@@ -67,15 +83,16 @@ public actor MessageBoxOutbox {
 
     init(directory: URL, discovery: MessageBoxDiscovery,
         makeClient: @escaping @Sendable (URL, ProtoWallet) throws -> MessageBoxClient) {
-        self.init(directory: directory,
-            resolveHost: { try await discovery.host(for: $0, fallback: $1) },
+        self.init(directory: directory, network: discovery.network,
+            resolveHost: { recipient, _ in try await discovery.host(for: recipient) },
             makeClient: makeClient)
     }
 
-    init(directory: URL,
-        resolveHost: @escaping @Sendable (PublicKey, URL) async throws -> URL,
+    init(directory: URL, network: BitcoinNetwork? = nil,
+        resolveHost: @escaping @Sendable (PublicKey, BitcoinNetwork) async throws -> URL,
         makeClient: @escaping @Sendable (URL, ProtoWallet) throws -> MessageBoxClient) {
         self.directory = directory
+        self.network = network
         self.resolveHost = resolveHost
         self.makeClient = makeClient
     }
@@ -96,21 +113,39 @@ public actor MessageBoxOutbox {
     }
 
     public func send(wallet: RemoteWallet, to recipient: PublicKey, satoshis: UInt64,
-        description: String, fallbackHost: URL) async throws -> String {
+        description: String) async throws -> String {
         try await send(wallet: wallet as any MessageBoxPayingWallet, to: recipient,
-            satoshis: satoshis, description: description, fallbackHost: fallbackHost)
+            satoshis: satoshis, description: description)
+    }
+
+    public func send(wallet: RemoteWallet, to destination: MessageBoxVerifiedDestination, satoshis: UInt64,
+        description: String) async throws -> String {
+        try await send(wallet: wallet as any MessageBoxPayingWallet, to: destination,
+            satoshis: satoshis, description: description)
+    }
+
+    func send(wallet: any MessageBoxPayingWallet, to destination: MessageBoxVerifiedDestination, satoshis: UInt64,
+        description: String) async throws -> String {
+        try await send(wallet: wallet, to: destination.identityKey, satoshis: satoshis,
+            description: description, verifiedHost: destination.host)
     }
 
     func send(wallet: any MessageBoxPayingWallet, to recipient: PublicKey, satoshis: UInt64,
-        description: String, fallbackHost: URL) async throws -> String {
+        description: String, verifiedHost: URL? = nil) async throws -> String {
         let sender = wallet.messageBoxIdentity
         let payee = Hex.encode(recipient.compressedBytes)
         guard active.insert(sender).inserted else { throw MessageBoxOutboxError.busy }
         defer { active.remove(sender) }
+        let chain = try await walletChain(wallet)
         try migrateSingleRecord(sender)
-        if let pending = try load(sender, payee) { throw MessageBoxOutboxError.pending(pending.txid) }
+        if let pending = try load(sender, payee) {
+            try requireMatchingChain(pending, chain)
+            throw MessageBoxOutboxError.pending(pending.txid)
+        }
         guard satoshis > 0 else { throw MessageBoxOutboxError.invalidAmount }
-        let host = try await resolveHost(recipient, fallbackHost)
+        let host: URL
+        if let verifiedHost { host = verifiedHost }
+        else { host = try await resolveHost(recipient, Self.network(for: chain)) }
         let client = try makeClient(host, wallet.protoWallet)
         try await client.requireFreeDelivery(to: recipient)
         try Task.checkCancellation()
@@ -129,7 +164,7 @@ public actor MessageBoxOutbox {
                         recipient: payee, amount: satoshis,
                         txid: payment.transactionID.displayHex, host: host, reference: payment.reference,
                         atomicBEEF: payment.atomicBEEF, envelope: envelope, broadcastAccepted: false,
-                        delivery: .offered)
+                        delivery: .offered, chain: chain, hostVerified: true)
                     // Saved as offered before the request leaves: from then on the server may hold
                     // the signed transaction, and a recipient who accepts it broadcasts it.
                     try await self.persist(record)
@@ -193,9 +228,8 @@ public actor MessageBoxOutbox {
         }
     }
 
-    /// Delivers the saved payment to `recipient` again, on the host it was first sent to, even if
-    /// the default was changed later. Returning success means server acceptance, not recipient
-    /// internalization.
+    /// Delivers the saved payment again. If the record predates verified routing, Retry resolves
+    /// the recipient's current signed advertisement before broadcasting or delivering it.
     ///
     /// Only a payment that was offered is retried. One storage has not accepted yet is broadcast
     /// first: its signed transaction is out of this wallet's hands, so putting it on chain only
@@ -216,14 +250,24 @@ public actor MessageBoxOutbox {
         let sender = wallet.messageBoxIdentity
         guard active.insert(sender).inserted else { throw MessageBoxOutboxError.busy }
         defer { active.remove(sender) }
+        let chain = try await walletChain(wallet)
         try migrateSingleRecord(sender)
         guard var pending = try load(sender, recipient.lowercased()) else {
             throw MessageBoxOutboxError.missingPayment
         }
+        try requireMatchingChain(pending, chain)
         if pending.broadcastRefused { throw MessageBoxOutboxError.broadcastRefused(pending.txid) }
         if pending.delivery == .notOffered { throw MessageBoxOutboxError.neverSent(pending.txid) }
         do {
             try Task.checkCancellation()
+            try await bindLegacyRecord(&pending, to: chain, wallet: wallet)
+            if !pending.hostVerified {
+                let identity = try PublicKey(Hex.decode(pending.recipient, maximumDecodedByteCount: 33))
+                pending.host = try await resolveHost(identity, Self.network(for: chain))
+                pending.hostVerified = true
+                pending.delivery = .offered
+                try persist(pending)
+            }
             if !pending.broadcastAccepted {
                 do {
                     try await wallet.resumeMessageBoxPayment(pending)
@@ -277,10 +321,13 @@ public actor MessageBoxOutbox {
         let sender = wallet.messageBoxIdentity
         guard active.insert(sender).inserted else { throw MessageBoxOutboxError.busy }
         defer { active.remove(sender) }
+        let chain = try await walletChain(wallet)
         try migrateSingleRecord(sender)
         guard var pending = try load(sender, recipient.lowercased()) else {
             throw MessageBoxOutboxError.missingPayment
         }
+        try requireMatchingChain(pending, chain)
+        try await bindLegacyRecord(&pending, to: chain, wallet: wallet)
         if pending.broadcastAccepted {
             try remove(sender, pending.recipient)
             return .forgotten(txid: pending.txid)
@@ -352,6 +399,37 @@ public actor MessageBoxOutbox {
         (try? PublicKey(Hex.decode(hex, maximumDecodedByteCount: 33))) != nil
     }
 
+    private static func network(for chain: Chain) -> BitcoinNetwork {
+        switch chain {
+        case .main: .mainnet
+        case .test: .testnet
+        }
+    }
+
+    private func walletChain(_ wallet: any MessageBoxPayingWallet) async throws -> Chain {
+        let chain = try await wallet.messageBoxChain()
+        if let network, network != Self.network(for: chain) {
+            throw MessageBoxOutboxError.discoveryChainMismatch
+        }
+        return chain
+    }
+
+    private func requireMatchingChain(_ record: MessageBoxPendingPayment, _ chain: Chain) throws {
+        if let savedChain = record.chain, savedChain != chain {
+            throw MessageBoxOutboxError.paymentChainMismatch
+        }
+    }
+
+    private func bindLegacyRecord(_ record: inout MessageBoxPendingPayment, to chain: Chain,
+        wallet: any MessageBoxPayingWallet) async throws {
+        guard record.chain == nil else { return }
+        guard try await wallet.ownsLegacyMessageBoxPayment(record) else {
+            throw MessageBoxOutboxError.legacyChainUnverified
+        }
+        record.chain = chain
+        try persist(record)
+    }
+
     /// The saved payment's delivery failed: logged in full, and reported by the error's own text.
     private static func notDelivered(_ txid: String, _ error: any Error) -> MessageBoxOutboxError {
         log("payment \(txid) is saved but was not delivered: \(ErrorDetail.describe(error))")
@@ -365,7 +443,14 @@ public actor MessageBoxOutbox {
     /// `error`'s user text for ``MessageBoxOutboxError/notDelivered(txid:reason:)``, with the
     /// query cut from any URL in it, as ``ErrorDetail/withoutQueries(_:)`` cuts it for the log.
     private static func reason(_ error: any Error) -> String {
-        ErrorDetail.withoutQueries((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        switch error {
+        case OverlayPolicyError.noCompetentHosts:
+            "No overlay host was found to look up the recipient's MessageBox."
+        case OverlayPolicyError.noSuccessfulResponses:
+            "No overlay host gave a usable response for the recipient's MessageBox."
+        default:
+            ErrorDetail.withoutQueries((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
     }
 
     private func file(_ sender: String, _ recipient: String) throws -> URL {
@@ -463,6 +548,8 @@ public enum MessageBoxDiscarded: Sendable, Equatable {
 protocol MessageBoxPayingWallet: Sendable {
     var messageBoxIdentity: String { get }
     var protoWallet: ProtoWallet { get }
+    func messageBoxChain() async throws -> Chain
+    func ownsLegacyMessageBoxPayment(_ pending: MessageBoxPendingPayment) async throws -> Bool
     func createMessageBoxPayment(recipient: PublicKey, satoshis: UInt64,
         derivationPrefix: String, derivationSuffix: String, description: String,
         beforeBroadcast: @escaping @Sendable (CounterpartyPayment) async throws -> Void) async throws -> CounterpartyPayment
@@ -475,6 +562,10 @@ protocol MessageBoxPayingWallet: Sendable {
 
 extension RemoteWallet: MessageBoxPayingWallet {
     var messageBoxIdentity: String { auth.identityKey }
+    func messageBoxChain() async throws -> Chain { try await connect().chain }
+    func ownsLegacyMessageBoxPayment(_ pending: MessageBoxPendingPayment) async throws -> Bool {
+        try await storage.ownsLegacyPeerPayAction(auth, txid: pending.txid, reference: pending.reference)
+    }
     func createMessageBoxPayment(recipient: PublicKey, satoshis: UInt64,
         derivationPrefix: String, derivationSuffix: String, description: String,
         beforeBroadcast: @escaping @Sendable (CounterpartyPayment) async throws -> Void) async throws -> CounterpartyPayment {
@@ -536,7 +627,7 @@ public struct MessageBoxPendingPayment: Codable, Sendable {
     public let recipient: String
     public let amount: UInt64
     public let txid: String
-    public let host: URL
+    public internal(set) var host: URL
     let reference: String
     let atomicBEEF: [UInt8]
     let envelope: MessageBoxEnvelope
@@ -547,12 +638,15 @@ public struct MessageBoxPendingPayment: Codable, Sendable {
     /// True once storage refused the broadcast for good: it failed the action, so this wallet can
     /// never send it. Discard forgets it; the recipient may still hold it.
     public internal(set) var broadcastRefused: Bool = false
+    /// Older records predate chain and host tracking and must be verified before reuse.
+    public internal(set) var chain: Chain? = nil
+    var hostVerified = false
 }
 
 extension MessageBoxPendingPayment {
     private enum CodingKeys: String, CodingKey {
         case sender, recipient, amount, txid, host, reference, atomicBEEF, envelope, broadcastAccepted, delivery
-        case broadcastRefused
+        case broadcastRefused, chain, hostVerified
     }
 
     /// A record saved before delivery was tracked reads as offered, the state that never
@@ -569,7 +663,9 @@ extension MessageBoxPendingPayment {
             envelope: try container.decode(MessageBoxEnvelope.self, forKey: .envelope),
             broadcastAccepted: try container.decode(Bool.self, forKey: .broadcastAccepted),
             delivery: try container.decodeIfPresent(MessageBoxDelivery.self, forKey: .delivery) ?? .offered,
-            broadcastRefused: try container.decodeIfPresent(Bool.self, forKey: .broadcastRefused) ?? false)
+            broadcastRefused: try container.decodeIfPresent(Bool.self, forKey: .broadcastRefused) ?? false,
+            chain: try container.decodeIfPresent(Chain.self, forKey: .chain),
+            hostVerified: try container.decodeIfPresent(Bool.self, forKey: .hostVerified) ?? false)
     }
 }
 
@@ -587,6 +683,7 @@ public enum MessageBoxDelivery: String, Codable, Sendable {
 
 public enum MessageBoxOutboxError: Error, LocalizedError, Sendable, Equatable {
     case busy, invalidAmount, missingPayment, invalidRecord, broadcastUncertain
+    case discoveryChainMismatch, paymentChainMismatch, legacyChainUnverified
     /// A payment to this recipient is saved and not delivered; a new one would pay them twice.
     case pending(String)
     /// The payment is saved but its delivery failed, for `reason`.
@@ -612,6 +709,9 @@ public enum MessageBoxOutboxError: Error, LocalizedError, Sendable, Equatable {
         case .invalidAmount: "Enter a positive payment amount."
         case .missingPayment: "There is no saved MessageBox payment to this recipient."
         case .invalidRecord: "The saved payment needs recovery. A new payment was not created."
+        case .discoveryChainMismatch: "MessageBox discovery is set to a different chain than the wallet's storage."
+        case .paymentChainMismatch: "This payment is saved on a different chain than the wallet's storage."
+        case .legacyChainUnverified: "The connected storage could not verify the chain of this older payment."
         case .broadcastUncertain: "The transaction's broadcast is not confirmed. Retry the saved payment."
         case .pending: "A payment to this recipient is saved but not delivered. Retry or discard it before sending them another."
         case .notDelivered(_, let reason): "The payment is saved but was not delivered. \(reason)"
