@@ -9,6 +9,7 @@ import BSVWallet
 import ToolboxAuth
 import ToolboxCore
 import ToolboxStorage
+import ToolboxStorageClient
 @testable import ToolboxWallet
 
 private actor OutboxTransport: AuthenticatedTransport {
@@ -52,6 +53,8 @@ private actor OutboxWallet: MessageBoxPayingWallet {
     nonisolated let messageBoxIdentity: String
     nonisolated let protoWallet: ProtoWallet
     nonisolated let sender: PublicKey
+    let chain: Chain
+    let ownsLegacyPayment: Bool
     var creates = 0
     var resumes = 0
     var broadcasts = 0
@@ -63,13 +66,17 @@ private actor OutboxWallet: MessageBoxPayingWallet {
     var storageSent = false
     /// What a broadcast of the saved transaction throws, if anything.
     var resumeError: WireError?
-    init(loseBroadcastResponse: Bool = false) throws {
+    init(loseBroadcastResponse: Bool = false, chain: Chain = .main, ownsLegacyPayment: Bool = true) throws {
         let key = try PrivateKey(Array(repeating: 0, count: 31) + [1])
         sender = key.publicKey
         messageBoxIdentity = Hex.encode(key.publicKey.compressedBytes)
         protoWallet = ProtoWallet(rootKey: key)
         self.loseBroadcastResponse = loseBroadcastResponse
+        self.chain = chain
+        self.ownsLegacyPayment = ownsLegacyPayment
     }
+    func messageBoxChain() async throws -> Chain { chain }
+    func ownsLegacyMessageBoxPayment(_ pending: MessageBoxPendingPayment) async throws -> Bool { ownsLegacyPayment }
     func refuseAborts() { abort = .answersFalse }
     func abortsAre(_ abort: Abort) { self.abort = abort }
     func storageHasSent() { storageSent = true }
@@ -138,9 +145,31 @@ private actor OutboxRecordingFacilitator: LookupFacilitator {
     }
 }
 
+private struct PartialOutboxLookup: LookupFacilitator {
+    func lookup(question: LookupQuestion, at host: OverlayHost) async throws -> LookupAnswer {
+        if host.rawValue == "https://timeout.example" { throw URLError(.timedOut) }
+        return try LookupAnswer(outputList: [])
+    }
+}
+
+private actor TestnetOutboxStorage: AuthenticatedTransport {
+    var methods: [String] = []
+
+    func send(method: String, path: String, query: String?, headers: [String: String],
+        body: [UInt8]?) async throws -> AuthenticatedResponse {
+        let request = try JSONDecoder().decode(JSONValue.self, from: Data(body ?? []))
+        let name = try XCTUnwrap(request["method"]?.stringValue)
+        let id = try XCTUnwrap(request["id"]?.intValue)
+        methods.append(name)
+        XCTAssertEqual(name, "makeAvailable")
+        return AuthenticatedResponse(statusCode: 200, headers: [:], body: Array(
+            #"{"jsonrpc":"2.0","id":\#(id),"result":{"storageIdentityKey":"02bb","storageName":"Test chain","chain":"test"}}"#.utf8))
+    }
+}
+
 final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
     private func make(_ directory: URL, _ transport: OutboxTransport) -> MessageBoxOutbox {
-        MessageBoxOutbox(directory: directory, resolveHost: { [host = self.host] _ in host },
+        MessageBoxOutbox(directory: directory, resolveHost: { [host = self.host] _, _ in host },
             makeClient: { try MessageBoxClient(host: $0, wallet: $1, transport: transport) })
     }
     private func directory() -> URL {
@@ -678,10 +707,81 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(remaining.isEmpty)
     }
 
-    func test_injectedDiscoverySelectsTheAdvertisedHost() async throws {
+    func test_legacyFallbackPaymentReResolvesAndRetriesTheSameEnvelope() async throws {
         let directory = directory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let payee = try recipient()
+        let original = OutboxTransport(), wallet = try OutboxWallet(loseBroadcastResponse: true, chain: .test)
+        let identity = try recipient()
+        let payee = Hex.encode(identity.compressedBytes)
+        let fallback = URL(string: "https://testnet.messagebox.1sat.app")!
+        let oldOutbox = MessageBoxOutbox(directory: directory, resolveHost: { _, _ in fallback },
+            makeClient: { try MessageBoxClient(host: $0, wallet: $1, transport: original) })
+        do {
+            _ = try await oldOutbox.send(wallet: wallet, to: identity, satoshis: 10, description: "Legacy payment")
+            XCTFail("The pending payment must be left on disk")
+        } catch MessageBoxOutboxError.notDelivered {}
+        let records = try await oldOutbox.pending(for: wallet.sender)
+        let saved = try XCTUnwrap(records.first)
+        let file = directory.appendingPathComponent(wallet.messageBoxIdentity + "." + payee + ".json")
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        legacy.removeValue(forKey: "hostVerified")
+        legacy.removeValue(forKey: "chain")
+        try JSONSerialization.data(withJSONObject: legacy).write(to: file)
+        await original.allowDelivery()
+
+        let unavailable = MessageBoxOutbox(directory: directory,
+            resolveHost: { _, _ in throw OverlayPolicyError.noCompetentHosts },
+            makeClient: { _, _ in
+                XCTFail("Retry must resolve a destination before delivery")
+                throw MessageBoxError.invalidHost
+            })
+        let wrongWallet = try OutboxWallet(ownsLegacyPayment: false)
+        do {
+            _ = try await unavailable.retry(wallet: wrongWallet, recipient: payee)
+            XCTFail("Legacy payments must be verified against storage")
+        } catch MessageBoxOutboxError.notDelivered(let txid, let reason) {
+            XCTAssertEqual(txid, saved.txid)
+            XCTAssertEqual(reason, MessageBoxOutboxError.legacyChainUnverified.errorDescription)
+        }
+        do {
+            _ = try await unavailable.retry(wallet: wallet, recipient: payee)
+            XCTFail("Retry must report the failed resolution")
+        } catch MessageBoxOutboxError.notDelivered(let txid, let reason) {
+            XCTAssertEqual(txid, saved.txid)
+            XCTAssertEqual(reason, "No overlay host was found to look up the recipient's MessageBox.")
+        }
+        let stillPending = try await unavailable.pending(for: wallet.sender)
+        XCTAssertEqual(stillPending.first?.host, fallback)
+        XCTAssertEqual(stillPending.first?.envelope, saved.envelope)
+        XCTAssertEqual(stillPending.first?.atomicBEEF, saved.atomicBEEF)
+        let resumesBefore = await wallet.resumes, wrongResumes = await wrongWallet.resumes
+        XCTAssertEqual(resumesBefore, 0)
+        XCTAssertEqual(wrongResumes, 0)
+
+        let destination = URL(string: "https://recipient.example/mb")!
+        let updated = OutboxTransport()
+        await updated.allowDelivery()
+        let upgraded = MessageBoxOutbox(directory: directory, resolveHost: { key, network in
+            XCTAssertEqual(key, identity)
+            XCTAssertEqual(network, .testnet)
+            return destination
+        }, makeClient: { host, wallet in
+            XCTAssertEqual(host, destination)
+            return try MessageBoxClient(host: host, wallet: wallet, transport: updated)
+        })
+        let retried = try await upgraded.retry(wallet: wallet, recipient: payee)
+        XCTAssertEqual(retried, saved.txid)
+        let originalBodies = await original.bodies, updatedBodies = await updated.bodies
+        XCTAssertEqual(originalBodies.count, 1)
+        XCTAssertEqual(updatedBodies, originalBodies)
+        let creates = await wallet.creates, resumesAfter = await wallet.resumes
+        XCTAssertEqual(creates, 1)
+        XCTAssertEqual(resumesAfter, 1)
+        let remaining = try await upgraded.pending(for: wallet.sender)
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    private func advertisedDestination() async throws -> MessageBoxDiscovery {
         // The payee's own signed advertisement, as TS `anointHost` makes it.
         let script = try await MessageBoxAdvertiser.lockingScript(
             host: URL(string: "https://testnet-box.example/mb")!,
@@ -691,13 +791,19 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let beef = try BEEF(version: .v2, merklePaths: [], transactions: [.raw(transaction)],
             limits: StorageLimits.beef)
         let item = try OutputListItem(beef: beef.serialized(limits: StorageLimits.beef), outputIndex: 0)
-        let discovery = MessageBoxDiscovery(resolver: OutboxAdvertisementResolver(
+        return MessageBoxDiscovery(resolver: OutboxAdvertisementResolver(
             answer: try LookupAnswer(outputList: [item])))
+    }
+
+    func test_injectedDiscoverySelectsTheAdvertisedHost() async throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let discovery = try await advertisedDestination()
         let transport = OutboxTransport(), wallet = try OutboxWallet()
         let outbox = MessageBoxOutbox(directory: directory, discovery: discovery,
             makeClient: { try MessageBoxClient(host: $0, wallet: $1, transport: transport) })
         do {
-            _ = try await outbox.send(wallet: wallet, to: payee, satoshis: 10,
+            _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
                 description: "Test PeerPay")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered {}
@@ -705,12 +811,40 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(stored.first?.host.absoluteString, "https://testnet-box.example/mb")
     }
 
-    func test_networkInitLooksUpOnThatNetworksTrackers() async throws {
+    func test_verifiedHandleDestinationTakesPrecedenceOverSignedOverlayAdvertisement() async throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = OutboxTransport(), wallet = try OutboxWallet()
+        let destination = try MessageBoxVerifiedDestination(identityKey: recipient(),
+            certificateMessageBox: URL(string: "https://certificate-box.example/mb")!)
+        let outbox = MessageBoxOutbox(directory: directory, discovery: try await advertisedDestination(),
+            makeClient: { host, wallet in
+                XCTAssertEqual(host, destination.host)
+                return try MessageBoxClient(host: host, wallet: wallet, transport: transport)
+            })
+        do {
+            _ = try await outbox.send(wallet: wallet, to: destination, satoshis: 10, description: "Handle payment")
+            XCTFail("Delivery must fail")
+        } catch MessageBoxOutboxError.notDelivered {}
+        let stored = try await outbox.pending(for: wallet.sender)
+        XCTAssertEqual(stored.first?.host, destination.host)
+        XCTAssertEqual(stored.first?.recipient, Hex.encode(destination.identityKey.compressedBytes))
+        await transport.allowDelivery()
+        let retry = try await outbox.retry(wallet: wallet, recipient: Hex.encode(destination.identityKey.compressedBytes))
+        XCTAssertEqual(retry, stored.first?.txid)
+    }
+
+    func test_defaultOutboxUsesTestnetWalletsTrackers() async throws {
         let directory = directory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let facilitator = OutboxRecordingFacilitator()
-        let transport = OutboxTransport(), wallet = try OutboxWallet()
-        let outbox = MessageBoxOutbox(directory: directory, network: .testnet, facilitator: facilitator,
+        let storageTransport = TestnetOutboxStorage()
+        let storage = StorageClient(endpoint: URL(string: "https://storage.example")!, transport: storageTransport)
+        let key = try PrivateKey(Array(repeating: 0, count: 31) + [1])
+        let wallet = RemoteWallet(storage: storage, identityKey: key,
+            auth: AuthID(identityKey: Hex.encode(key.publicKey.compressedBytes)))
+        let transport = OutboxTransport()
+        let outbox = MessageBoxOutbox(directory: directory, network: nil, facilitator: facilitator,
             makeClient: { try MessageBoxClient(host: $0, wallet: $1, transport: transport) })
         do {
             _ = try await outbox.send(wallet: wallet, to: try recipient(), satoshis: 10,
@@ -721,10 +855,105 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(hosts.isEmpty)
         XCTAssertEqual(Set(hosts), Set(MessageBoxDiscovery.testnetSLAPTrackers))
         // No host means nothing was created or saved.
-        let stored = try await outbox.pending(for: wallet.sender)
+        let stored = try await outbox.pending(for: key.publicKey)
         XCTAssertTrue(stored.isEmpty)
-        let creates = await wallet.creates
+        let methods = await storageTransport.methods
+        XCTAssertEqual(methods, ["makeAvailable"])
+    }
+
+    func test_discoveryChainMismatchStopsBeforeLookupOrPayment() async throws {
+        let facilitator = OutboxRecordingFacilitator(), wallet = try OutboxWallet(chain: .test)
+        let outbox = MessageBoxOutbox(directory: directory(), network: .mainnet, facilitator: facilitator,
+            makeClient: { _, _ in
+                XCTFail("A mismatched discovery must not reach the MessageBox")
+                throw MessageBoxError.invalidHost
+            })
+        do {
+            _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10, description: "Cross-chain")
+            XCTFail("Discovery must match wallet storage")
+        } catch MessageBoxOutboxError.discoveryChainMismatch {}
+        let hosts = await facilitator.hosts, creates = await wallet.creates
+        XCTAssertTrue(hosts.isEmpty)
         XCTAssertEqual(creates, 0)
+    }
+
+    func test_savedPaymentRejectsRetryAndDiscardFromAnotherChain() async throws {
+        let directory = directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let transport = OutboxTransport(), testWallet = try OutboxWallet(loseBroadcastResponse: true, chain: .test)
+        let mainWallet = try OutboxWallet()
+        let payee = Hex.encode(try recipient().compressedBytes)
+        do {
+            _ = try await make(directory, transport).send(wallet: testWallet, to: recipient(), satoshis: 10,
+                description: "Testnet payment")
+            XCTFail("Delivery must fail")
+        } catch MessageBoxOutboxError.notDelivered {}
+        let outbox = make(directory, transport)
+        let sentBefore = await transport.bodies
+        do {
+            _ = try await outbox.retry(wallet: mainWallet, recipient: payee)
+            XCTFail("The wrong chain must not retry the payment")
+        } catch MessageBoxOutboxError.paymentChainMismatch {}
+        do {
+            _ = try await outbox.discard(wallet: mainWallet, recipient: payee)
+            XCTFail("The wrong chain must not discard the payment")
+        } catch MessageBoxOutboxError.paymentChainMismatch {}
+        let resumes = await mainWallet.resumes, aborts = await mainWallet.aborts
+        let sentAfter = await transport.bodies
+        XCTAssertEqual(resumes, 0)
+        XCTAssertEqual(aborts, 0)
+        XCTAssertEqual(sentAfter, sentBefore)
+        let saved = try await outbox.pending(for: testWallet.sender)
+        XCTAssertEqual(saved.first?.chain, .test)
+        await transport.allowDelivery()
+        let txid = try await outbox.retry(wallet: testWallet, recipient: payee)
+        XCTAssertEqual(txid, saved.first?.txid)
+    }
+
+    private func expectDiscoveryFailure(_ discovery: MessageBoxDiscovery, _ check: (any Error) -> Void) async throws {
+        let wallet = try OutboxWallet()
+        let outbox = MessageBoxOutbox(directory: directory(), discovery: discovery,
+            makeClient: { _, _ in
+                XCTFail("Discovery failure must stop before contacting a MessageBox")
+                throw MessageBoxError.invalidHost
+            })
+        do {
+            _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10, description: "No payment")
+            XCTFail("Discovery must fail")
+        } catch { check(error) }
+        let creates = await wallet.creates
+        let pending = try await outbox.pending(for: wallet.sender)
+        XCTAssertEqual(creates, 0)
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func test_freeformDiscoveryResponseStopsBeforePayment() async throws {
+        let discovery = MessageBoxDiscovery(resolver: OutboxAdvertisementResolver(answer: .freeform([])))
+        try await expectDiscoveryFailure(discovery) { error in
+            XCTAssertEqual(error as? MessageBoxAdvertisementError, .unexpectedLookupAnswer)
+        }
+    }
+
+    func test_emptyDiscoveryWithATimeoutReportsTheFailedHostBeforePayment() async throws {
+        let service = try OverlayService(rawValue: "ls_messagebox")
+        let lookup = try LookupResolver(facilitator: PartialOutboxLookup(), slapTrackers: [],
+            hostOverrides: [service: [OverlayHost(rawValue: "https://empty.example"),
+                OverlayHost(rawValue: "https://timeout.example")]], beefLimits: StorageLimits.beef)
+        try await expectDiscoveryFailure(MessageBoxDiscovery(resolver: lookup)) { error in
+            guard case .incompleteLookup(let failures, 0)? = error as? MessageBoxDiscoveryError else {
+                return XCTFail("Expected a partial lookup error, got \(error)")
+            }
+            XCTAssertEqual(failures.count, 1)
+            XCTAssertTrue(failures[0].contains("https://timeout.example"))
+            XCTAssertTrue(failures[0].contains(String(URLError.timedOut.rawValue)))
+        }
+    }
+
+    func test_successfulEmptyDiscoveryReportsNoHostBeforePayment() async throws {
+        let discovery = MessageBoxDiscovery(resolver: OutboxAdvertisementResolver(answer: .outputList([])))
+        try await expectDiscoveryFailure(discovery) { error in
+            XCTAssertEqual(error as? MessageBoxError, .recipientHasNoHost)
+        }
     }
 
     func test_paidDeliveryIsRefusedBeforeCreatingAnyPayment() async throws {

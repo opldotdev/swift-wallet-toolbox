@@ -41,7 +41,7 @@ public struct StorageUser: Equatable, Sendable {
     }
 }
 
-public enum Chain: String, Equatable, Sendable {
+public enum Chain: String, Codable, Equatable, Sendable {
     case main
     case test
 }
