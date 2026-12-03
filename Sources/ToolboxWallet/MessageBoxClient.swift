@@ -528,6 +528,9 @@ public enum MessageBoxError: Error, LocalizedError, Sendable, Equatable {
     case recipientAccountRequired
     /// The server refused with an error code other than the account gate's.
     case refused(status: Int, code: String)
+    /// The recipient has signed no MessageBox advertisement, so there is no host to deliver to.
+    /// Nothing was sent. A BRC-169 handle names its messagebox in its resolution instead.
+    case recipientHasNoHost
 
     /// The server answered and turned the request down, so nothing it was asked to store was
     /// stored: an account, block, fee or rejection decision, or a 4xx other than 408 and 429.
@@ -541,7 +544,7 @@ public enum MessageBoxError: Error, LocalizedError, Sendable, Equatable {
             false
         case .httpStatus(let status), .refused(let status, _):
             (400..<500).contains(status) && status != 408 && status != 429
-        case .invalidHost, .invalidResponse, .invalidMessage:
+        case .invalidHost, .invalidResponse, .invalidMessage, .recipientHasNoHost:
             false
         }
     }
@@ -568,6 +571,7 @@ public enum MessageBoxError: Error, LocalizedError, Sendable, Equatable {
         case .rejected: "The MessageBox server did not accept the delivery."
         case .invalidMessage: "The message, box name or message ID is not valid for MessageBox."
         case .httpStatus(let status): "The MessageBox server returned HTTP \(status)."
+        case .recipientHasNoHost: "This recipient hasn't set up a MessageBox, so the payment can't be delivered."
         }
     }
 }

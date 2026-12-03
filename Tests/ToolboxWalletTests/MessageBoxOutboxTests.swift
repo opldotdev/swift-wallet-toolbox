@@ -140,7 +140,7 @@ private actor OutboxRecordingFacilitator: LookupFacilitator {
 
 final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
     private func make(_ directory: URL, _ transport: OutboxTransport) -> MessageBoxOutbox {
-        MessageBoxOutbox(directory: directory, resolveHost: { _, fallback in fallback },
+        MessageBoxOutbox(directory: directory, resolveHost: { [host = self.host] _ in host },
             makeClient: { try MessageBoxClient(host: $0, wallet: $1, transport: transport) })
     }
     private func directory() -> URL {
@@ -163,7 +163,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = try recipient()
         do {
             _ = try await outbox.send(wallet: wallet, to: payee, satoshis: 10,
-                description: "Test PeerPay", fallbackHost: host)
+                description: "Test PeerPay")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered(_, let reason) {
             XCTAssertFalse(reason.isEmpty, "the delivery's own failure must reach the caller")
@@ -176,7 +176,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         // A new payment to the same recipient, with any amount or host, cannot overwrite it.
         do {
             _ = try await outbox.send(wallet: wallet, to: payee, satoshis: 20,
-                description: "Do not double spend", fallbackHost: URL(string: "https://changed.example")!)
+                description: "Do not double spend")
             XCTFail("A saved payment must block a second one to the same recipient")
         } catch MessageBoxOutboxError.pending {}
         await transport.allowDelivery()
@@ -201,7 +201,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let outbox = make(directory, transport)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Test PeerPay", fallbackHost: host)
+                description: "Test PeerPay")
             XCTFail("Lost response must be pending")
         } catch MessageBoxOutboxError.notDelivered {}
         let pending = try await outbox.pending(for: wallet.sender)
@@ -224,7 +224,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         await transport.refuseDelivery()
         do {
             _ = try await make(directory, transport).send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Test PeerPay", fallbackHost: host)
+                description: "Test PeerPay")
             XCTFail("A refused delivery must fail the send")
         } catch MessageBoxError.recipientAccountRequired {}
         let broadcasts = await wallet.broadcasts, aborts = await wallet.aborts
@@ -241,12 +241,12 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let outbox = make(directory, transport)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Stuck", fallbackHost: host)
+                description: "Stuck")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered {}
         await transport.allowDelivery()
         let txid = try await outbox.send(wallet: wallet, to: other(), satoshis: 20,
-            description: "Someone else", fallbackHost: host)
+            description: "Someone else")
         XCTAssertFalse(txid.isEmpty)
         let pending = try await outbox.pending(for: wallet.sender)
         let stuck = Hex.encode(try recipient().compressedBytes)
@@ -261,7 +261,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Stuck", fallbackHost: host)
+                description: "Stuck")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered {}
         let saved = try await outbox.pending(for: wallet.sender)
@@ -285,7 +285,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Stuck", fallbackHost: host)
+                description: "Stuck")
             XCTFail("Lost response must be pending")
         } catch MessageBoxOutboxError.notDelivered {}
         let saved = try await outbox.pending(for: wallet.sender)
@@ -334,7 +334,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Delivered", fallbackHost: host)
+                description: "Delivered")
             XCTFail("Lost response must be pending")
         } catch MessageBoxOutboxError.notDelivered {}
         do {
@@ -375,7 +375,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Refused", fallbackHost: host)
+                description: "Refused")
             XCTFail("A refused delivery must fail the send")
         } catch MessageBoxOutboxError.notReleased(_, let reason) {
             XCTAssertTrue(reason.contains("no account"), reason)
@@ -429,7 +429,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Refused", fallbackHost: host)
+                description: "Refused")
             XCTFail("A refused delivery must fail the send")
         } catch MessageBoxOutboxError.notReleased {}
         await wallet.abortsAre(.storageRefuses)
@@ -460,7 +460,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Refused", fallbackHost: host)
+                description: "Refused")
             XCTFail("A refused delivery must fail the send")
         } catch MessageBoxOutboxError.notReleased {}
         await wallet.abortsAre(.storageRefuses)
@@ -485,7 +485,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
             let payee = Hex.encode(try recipient().compressedBytes)
             do {
                 _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                    description: "Refused", fallbackHost: host)
+                    description: "Refused")
                 XCTFail("A refused delivery must fail the send")
             } catch MessageBoxOutboxError.notReleased {}
             await wallet.abortsAre(.fails(transient))
@@ -515,7 +515,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Expired", fallbackHost: host)
+                description: "Expired")
             XCTFail("Lost response must be pending")
         } catch MessageBoxOutboxError.notDelivered {}
 
@@ -577,7 +577,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         await wallet.refuseAborts()
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Old", fallbackHost: host)
+                description: "Old")
             XCTFail("A refused delivery must fail the send")
         } catch MessageBoxOutboxError.notReleased {}
         let url = directory.appendingPathComponent(wallet.messageBoxIdentity + "." + payee + ".json")
@@ -613,7 +613,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
             "the bytes are kept on disk")
         await transport.allowDelivery()
         let txid = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-            description: "After", fallbackHost: host)
+            description: "After")
         XCTAssertFalse(txid.isEmpty)
     }
 
@@ -625,7 +625,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Stuck", fallbackHost: host)
+                description: "Stuck")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered {}
         let current = directory.appendingPathComponent(wallet.messageBoxIdentity + "." + payee + ".json")
@@ -644,7 +644,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let outbox = make(directory, transport)
         do {
             _ = try await outbox.send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Stuck", fallbackHost: host)
+                description: "Stuck")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered {}
         try Data("{}".utf8).write(to: directory.appendingPathComponent(wallet.messageBoxIdentity + ".backup.json"))
@@ -661,7 +661,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         let payee = Hex.encode(try recipient().compressedBytes)
         do {
             _ = try await make(directory, transport).send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "Old", fallbackHost: host)
+                description: "Old")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered {}
         let current = directory.appendingPathComponent(wallet.messageBoxIdentity + "." + payee + ".json")
@@ -698,7 +698,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
             makeClient: { try MessageBoxClient(host: $0, wallet: $1, transport: transport) })
         do {
             _ = try await outbox.send(wallet: wallet, to: payee, satoshis: 10,
-                description: "Test PeerPay", fallbackHost: URL(string: "https://fallback.example")!)
+                description: "Test PeerPay")
             XCTFail("Delivery must fail")
         } catch MessageBoxOutboxError.notDelivered {}
         let stored = try await outbox.pending(for: wallet.sender)
@@ -714,14 +714,17 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
             makeClient: { try MessageBoxClient(host: $0, wallet: $1, transport: transport) })
         do {
             _ = try await outbox.send(wallet: wallet, to: try recipient(), satoshis: 10,
-                description: "Test PeerPay", fallbackHost: URL(string: "https://fallback.example")!)
-            XCTFail("Delivery must fail")
-        } catch MessageBoxOutboxError.notDelivered {}
+                description: "Test PeerPay")
+            XCTFail("No tracker names a host, so the lookup must fail")
+        } catch OverlayPolicyError.noCompetentHosts {}
         let hosts = await facilitator.hosts
         XCTAssertFalse(hosts.isEmpty)
         XCTAssertEqual(Set(hosts), Set(MessageBoxDiscovery.testnetSLAPTrackers))
+        // No host means nothing was created or saved.
         let stored = try await outbox.pending(for: wallet.sender)
-        XCTAssertEqual(stored.first?.host.host, "fallback.example")
+        XCTAssertTrue(stored.isEmpty)
+        let creates = await wallet.creates
+        XCTAssertEqual(creates, 0)
     }
 
     func test_paidDeliveryIsRefusedBeforeCreatingAnyPayment() async throws {
@@ -731,7 +734,7 @@ final class MessageBoxOutboxTests: XCTestCase, @unchecked Sendable {
         await transport.requireFee()
         do {
             _ = try await make(directory, transport).send(wallet: wallet, to: recipient(), satoshis: 10,
-                description: "No fee consent", fallbackHost: URL(string: "https://original.example")!)
+                description: "No fee consent")
             XCTFail("Fees require separate consent")
         } catch MessageBoxError.deliveryFeeRequired {}
         let creates = await wallet.creates

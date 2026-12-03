@@ -99,13 +99,15 @@ output and have the wallet sign it. This is advisory GHSA-36f9-7rg5-cpf8 in the 
 `ToolboxWallet` includes the HTTP PeerPay sending path from
 [`@bsv/message-box-client`](https://github.com/bsv-blockchain/ts-stack/tree/main/packages/messaging/message-box-client).
 It reuses SDK cryptography and overlay lookup, authenticated HTTP, and BRC-29 payments.
-Applications supply the default server; recipient `ls_messagebox` advertisements take precedence.
+The recipient's host is the one its signed `ls_messagebox` advertisement names. There is no
+default server: a recipient with no advertisement throws `MessageBoxError.recipientHasNoHost`.
+A BRC-169 handle's messagebox comes from resolving the handle, not from here.
 
 ```swift
 let outbox = MessageBoxOutbox(directory: applicationSupport.appendingPathComponent("MessageBoxOutbox"))
 let txid = try await outbox.send(
     wallet: wallet, to: recipientIdentityKey, satoshis: 1_000,
-    description: "PeerPay payment", fallbackHost: configuredMessageBoxURL
+    description: "PeerPay payment"
 )
 ```
 

@@ -8,8 +8,10 @@ import BSVTransaction
 import ToolboxStorage
 import ToolboxCore
 
-/// Matches MessageBoxClient.queryAdvertisements: resolve ls_messagebox, keep the first
-/// advertisement the recipient signed, and use the configured fallback when there is none.
+/// Matches MessageBoxClient.queryAdvertisements: resolve ls_messagebox and keep the first
+/// advertisement the recipient signed. There is no fallback host: a recipient with no signed
+/// advertisement has no host here (``MessageBoxError/recipientHasNoHost``), and a lookup that
+/// fails throws its error. A BRC-169 handle names its own messagebox in its resolution.
 public struct MessageBoxDiscovery: Sendable {
     /// `DEFAULT_SLAP_TRACKERS` in @bsv/sdk `src/overlay-tools/LookupResolver.ts`.
     public static let mainnetSLAPTrackers = ["https://overlay-us-1.bsvb.tech",
@@ -42,30 +44,22 @@ public struct MessageBoxDiscovery: Sendable {
             beefLimits: StorageLimits.beef)
     }
 
-    public func host(for recipient: PublicKey, fallback: URL) async throws -> URL {
-        let fallback = try MessageBoxHost.configured(fallback.absoluteString)
-        do {
-            let query = try JSONEncoder().encode(["identityKey": Hex.encode(recipient.compressedBytes)])
-            let answer = try await resolver.resolve(LookupQuestion(
-                service: OverlayService(rawValue: "ls_messagebox"), query: Array(query)))
-            if case .outputList(let outputs) = answer {
-                // As TS 2.7.0 `queryAdvertisements`: only an advertisement the recipient signed
-                // counts, so nobody else can route the recipient's payments to their own host.
-                for output in outputs {
-                    try Task.checkCancellation()
-                    guard let advertisement = await MessageBoxAdvertiser.advertisement(output, identity: recipient)
-                    else { continue }
-                    return advertisement.host
-                }
+    public func host(for recipient: PublicKey) async throws -> URL {
+        let query = try JSONEncoder().encode(["identityKey": Hex.encode(recipient.compressedBytes)])
+        let answer = try await resolver.resolve(LookupQuestion(
+            service: OverlayService(rawValue: "ls_messagebox"), query: Array(query)))
+        if case .outputList(let outputs) = answer {
+            // As TS 2.7.0 `queryAdvertisements`: only an advertisement the recipient signed
+            // counts, so nobody else can route the recipient's payments to their own host.
+            for output in outputs {
+                try Task.checkCancellation()
+                guard let advertisement = await MessageBoxAdvertiser.advertisement(output, identity: recipient)
+                else { continue }
+                return advertisement.host
             }
-        } catch is CancellationError { throw CancellationError() }
-        catch {
-            // The reference client falls back on an unavailable overlay; the reason is logged.
-            ToolboxLog.error("ToolboxWallet.MessageBox", "MessageBox host lookup failed, using the "
-                + "default host: \(ErrorDetail.describe(error))")
         }
         try Task.checkCancellation()
-        return fallback
+        throw MessageBoxError.recipientHasNoHost
     }
 
 }

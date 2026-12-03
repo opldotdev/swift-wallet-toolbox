@@ -29,7 +29,7 @@ import ToolboxStorage
 /// forgotten.
 public actor MessageBoxOutbox {
     private let directory: URL
-    private let resolveHost: @Sendable (PublicKey, URL) async throws -> URL
+    private let resolveHost: @Sendable (PublicKey) async throws -> URL
     private let makeClient: @Sendable (URL, ProtoWallet) throws -> MessageBoxClient
     private var active: Set<String> = []
 
@@ -50,11 +50,11 @@ public actor MessageBoxOutbox {
     init(directory: URL, network: BitcoinNetwork, facilitator: (any LookupFacilitator)?,
         makeClient: @escaping @Sendable (URL, ProtoWallet) throws -> MessageBoxClient) {
         self.init(directory: directory,
-            resolveHost: { recipient, fallback in
+            resolveHost: { recipient in
                 let discovery = try facilitator.map {
                     try MessageBoxDiscovery(network: network, facilitator: $0)
                 } ?? MessageBoxDiscovery(network: network)
-                return try await discovery.host(for: recipient, fallback: fallback)
+                return try await discovery.host(for: recipient)
             },
             makeClient: makeClient)
     }
@@ -68,12 +68,12 @@ public actor MessageBoxOutbox {
     init(directory: URL, discovery: MessageBoxDiscovery,
         makeClient: @escaping @Sendable (URL, ProtoWallet) throws -> MessageBoxClient) {
         self.init(directory: directory,
-            resolveHost: { try await discovery.host(for: $0, fallback: $1) },
+            resolveHost: { try await discovery.host(for: $0) },
             makeClient: makeClient)
     }
 
     init(directory: URL,
-        resolveHost: @escaping @Sendable (PublicKey, URL) async throws -> URL,
+        resolveHost: @escaping @Sendable (PublicKey) async throws -> URL,
         makeClient: @escaping @Sendable (URL, ProtoWallet) throws -> MessageBoxClient) {
         self.directory = directory
         self.resolveHost = resolveHost
@@ -96,13 +96,13 @@ public actor MessageBoxOutbox {
     }
 
     public func send(wallet: RemoteWallet, to recipient: PublicKey, satoshis: UInt64,
-        description: String, fallbackHost: URL) async throws -> String {
+        description: String) async throws -> String {
         try await send(wallet: wallet as any MessageBoxPayingWallet, to: recipient,
-            satoshis: satoshis, description: description, fallbackHost: fallbackHost)
+            satoshis: satoshis, description: description)
     }
 
     func send(wallet: any MessageBoxPayingWallet, to recipient: PublicKey, satoshis: UInt64,
-        description: String, fallbackHost: URL) async throws -> String {
+        description: String) async throws -> String {
         let sender = wallet.messageBoxIdentity
         let payee = Hex.encode(recipient.compressedBytes)
         guard active.insert(sender).inserted else { throw MessageBoxOutboxError.busy }
@@ -110,7 +110,7 @@ public actor MessageBoxOutbox {
         try migrateSingleRecord(sender)
         if let pending = try load(sender, payee) { throw MessageBoxOutboxError.pending(pending.txid) }
         guard satoshis > 0 else { throw MessageBoxOutboxError.invalidAmount }
-        let host = try await resolveHost(recipient, fallbackHost)
+        let host = try await resolveHost(recipient)
         let client = try makeClient(host, wallet.protoWallet)
         try await client.requireFreeDelivery(to: recipient)
         try Task.checkCancellation()
