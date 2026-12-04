@@ -35,6 +35,15 @@ final class OutputDecodingTests: XCTestCase {
         XCTAssertEqual(decoded.outputs[0].lockingScript, [0x76, 0xa9, 0x14])
     }
 
+    /// A proof graph past the old 8 MiB response bound reads: two 6 MB inscriptions in one listing
+    /// make a BEEF that size, and the TypeScript store sends it whole.
+    func test_aByteArrayPastEightMebibytesReads() throws {
+        let count = (8 << 20) + 1
+        let bytes = try StorageClient.byteArray(.array(Array(repeating: .number(7), count: count)))
+        XCTAssertEqual(bytes?.count, count)
+        XCTAssertEqual(bytes?.last, 7)
+    }
+
     func test_anEmptyWalletDecodes() throws {
         let decoded = try StorageClient.decodeOutputs(
             try result(#"{"totalOutputs": 0, "outputs": []}"#)

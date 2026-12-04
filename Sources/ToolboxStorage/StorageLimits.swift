@@ -6,17 +6,22 @@ import BSVTransaction
 /// application should accept. A wallet does have an opinion, and it belongs low in the stack so
 /// every layer that touches storage shares one set of bounds rather than each inventing its own.
 ///
-/// These are not consensus rules. They are what a wallet talking to a remote store is willing to
-/// assemble or read — generous for real payments and data, far below a memory problem.
+/// The byte bounds follow consensus, not taste: a transaction, or one script in it, may be as large
+/// as a block may carry since Genesis, 1 GB. The TypeScript SDK and toolbox read any length, so a
+/// wallet that loads there must load here: a 6 MB audio inscription past an earlier 1 MiB script
+/// bound failed a whole migration. The bounds are checked, never allocated.
 public enum StorageLimits {
+
+    /// The largest transaction BSV consensus accepts since Genesis (`maxtxsize`), in bytes.
+    public static let consensusMaximumTransactionByteCount = 1_000_000_000
 
     public static let transaction: TransactionLimits = {
         // Constants that satisfy every check the initialiser makes.
         try! TransactionLimits(
-            maximumTransactionByteCount: 4 << 20,
+            maximumTransactionByteCount: consensusMaximumTransactionByteCount,
             maximumInputCount: 100_000,
             maximumOutputCount: 100_000,
-            maximumScriptByteCount: 1 << 20
+            maximumScriptByteCount: UInt64(consensusMaximumTransactionByteCount)
         )
     }()
 
@@ -29,8 +34,10 @@ public enum StorageLimits {
     }()
 
     public static let beef: BEEFLimits = {
+        // A whole transaction of the largest size, with room for its ancestors. Twice the
+        // transaction bound, not more: `Int` is 32 bits on arm64_32 watchOS, and 2 GB still fits.
         try! BEEFLimits(
-            maximumByteCount: 8 << 20,
+            maximumByteCount: 2 * consensusMaximumTransactionByteCount,
             maximumMerklePathCount: 10_000,
             maximumTransactionCount: 10_000,
             transactionLimits: transaction,
