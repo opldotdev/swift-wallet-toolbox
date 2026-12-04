@@ -192,8 +192,11 @@ extension StorageClient {
     }
 
     /// Reads a JSON array of byte values, bounded. Absent is `nil`; malformed is a refusal, not a
-    /// silent `nil`, because an unreadable proof graph is not the same as no proof graph.
-    static func byteArray(_ value: JSONValue?, maximumCount: Int = 8 << 20) throws -> [UInt8]? {
+    /// silent `nil`, because an unreadable proof graph is not the same as no proof graph. The bound
+    /// is the BEEF bound, so a proof graph the parser would accept is never refused here first.
+    static func byteArray(
+        _ value: JSONValue?, maximumCount: Int = StorageLimits.beef.maximumByteCount
+    ) throws -> [UInt8]? {
         guard let value, value != .null else { return nil }
         guard let elements = value.arrayValue, elements.count <= maximumCount else {
             throw StorageClientError.unreadableResponse(method: "createAction")

@@ -247,7 +247,14 @@ let package = Package(
             dependencies: ["ToolboxPortable"],
             resources: [.copy("Fixtures")]
         ),
-        .testTarget(name: "ToolboxStorageTests", dependencies: ["ToolboxStorage"]),
+        .testTarget(
+            name: "ToolboxStorageTests",
+            dependencies: [
+                "ToolboxStorage",
+                .product(name: "BSVScript", package: "swift-sdk"),
+                .product(name: "BSVTransaction", package: "swift-sdk"),
+            ]
+        ),
         .testTarget(
             name: "ToolboxStorageClientTests",
             dependencies: [
