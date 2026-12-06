@@ -51,7 +51,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/opldotdev/swift-sdk.git",
       "state" : {
-        "revision" : "9a191f5f3979fcc60d9fd440b284f714ae26dab3"
+        "revision" : "d9fece6ab572539cb3d893049e7db8c0c7288680"
       }
     },
     {
