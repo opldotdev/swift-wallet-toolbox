@@ -42,7 +42,7 @@ let package = Package(
         // moves when we mean it to, which is also when we re-run conformance.
         .package(
             url: "https://github.com/opldotdev/swift-sdk.git",
-            revision: "9a191f5f3979fcc60d9fd440b284f714ae26dab3"
+            revision: "d9fece6ab572539cb3d893049e7db8c0c7288680"
         ),
         // The Socket.IO client for live MessageBox delivery. Apple platforms only: it runs on
         // Starscream and Foundation's networking, so on Linux the adapter target builds empty.
