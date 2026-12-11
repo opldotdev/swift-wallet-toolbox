@@ -204,9 +204,26 @@ public actor StorageClient {
     private func logged(
         _ error: StorageClientError, _ response: AuthenticatedResponse, _ why: String
     ) -> StorageClientError {
-        Self.log("storage \(error.method) on \(ErrorDetail.hostPath(endpoint)) answered HTTP "
-            + "\(response.statusCode) (\(why)); body: \(ErrorDetail.bodyPreview(response.body))")
+        Self.log(Self.unusableReplyLine(
+            method: error.method, hostPath: ErrorDetail.hostPath(endpoint),
+            statusCode: response.statusCode, why: why, body: response.body
+        ))
         return error
+    }
+
+    /// Calls whose reply holds a person's certificates, fields and keyrings included: a log
+    /// never carries their body.
+    static let bodyWithheldMethods: Set<String> = ["listCertificates"]
+
+    /// The log line for a reply that could not be used. The body is shown for diagnosis, except
+    /// for a call in `bodyWithheldMethods`, where only its size is.
+    static func unusableReplyLine(
+        method: String, hostPath: String, statusCode: Int, why: String, body: [UInt8]
+    ) -> String {
+        let shown = bodyWithheldMethods.contains(method)
+            ? "withheld (\(body.count) bytes)"
+            : ErrorDetail.bodyPreview(body)
+        return "storage \(method) on \(hostPath) answered HTTP \(statusCode) (\(why)); body: \(shown)"
     }
 
     static func log(_ message: String) {
