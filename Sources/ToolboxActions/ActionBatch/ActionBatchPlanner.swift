@@ -620,13 +620,9 @@ enum ActionBatchPlanner {
             + 4
     }
 
+    /// `varUintSize`. Clamping keeps the old total: a negative length still counts one byte.
     static func varIntSize(_ value: Int) -> Int {
-        switch value {
-        case ...0xfc: 1
-        case ...0xffff: 3
-        case ...0xffff_ffff: 5
-        default: 9
-        }
+        CompactSize.encodedLength(of: UInt64(clamping: value))
     }
 
     static func unlockingLength(_ unlocking: WalletInputUnlocking) -> UInt32 {
