@@ -362,15 +362,6 @@ public enum ActionSigner {
     }
 
     private static func hexBytes(_ text: String) -> [UInt8]? {
-        guard text.count.isMultiple(of: 2) else { return nil }
-        var bytes: [UInt8] = []
-        var index = text.startIndex
-        while index < text.endIndex {
-            let next = text.index(index, offsetBy: 2)
-            guard let byte = UInt8(text[index..<next], radix: 16) else { return nil }
-            bytes.append(byte)
-            index = next
-        }
-        return bytes
+        try? Hex.decode(text, maximumDecodedByteCount: .max)
     }
 }

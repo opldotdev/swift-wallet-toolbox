@@ -217,8 +217,4 @@ extension StorageClient {
         }
         return narrowed
     }
-
-    static func hexText(_ bytes: [UInt8]) -> String {
-        bytes.map { String(format: "%02x", $0) }.joined()
-    }
 }
