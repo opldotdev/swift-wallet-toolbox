@@ -154,7 +154,7 @@ let package = Package(
         // Paymail discovery, payment-output resolution, and signed-transaction delivery.
         .target(
             name: "ToolboxPaymail",
-            dependencies: ["ToolboxCore"]
+            dependencies: ["ToolboxCore", .product(name: "BSVCore", package: "swift-sdk")]
         ),
 
         // Building, funding and signing transactions, and the BRC-29 script template. This is
@@ -218,8 +218,7 @@ let package = Package(
 
         // Scheduled background work: rebroadcast, proof collection, abandonment.
         .target(
-            name: "ToolboxMonitor",
-            dependencies: ["ToolboxCore", "ToolboxStorage", "ToolboxServices"]
+            name: "ToolboxMonitor"
         ),
 
         .testTarget(name: "ToolboxCoreTests", dependencies: ["ToolboxCore"]),

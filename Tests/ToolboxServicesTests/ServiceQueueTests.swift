@@ -17,28 +17,22 @@ final class ServiceQueueTests: XCTestCase {
         .init(name: name) { throw Refusal() }
     }
 
-    func test_theFirstProviderAnswers() async throws {
-        let queue = ServiceQueue([provider("arc", answers: 1), provider("woc", answers: 2)])
+    /// One provider being down is not an outage: the first provider that answers is the answer.
+    func test_theFirstProviderThatAnswersWins() async {
+        let cases: [(label: String, providers: [ServiceQueue<Int>.Provider], expected: Int)] = [
+            ("first answers", [provider("arc", answers: 1), provider("woc", answers: 2)], 1),
+            ("one failure", [failing("arc"), provider("woc", answers: 2)], 2),
+            ("several failures", [failing("arc"), failing("woc"), provider("bitails", answers: 3)], 3),
+        ]
 
-        let answer = try await queue.resolve()
-
-        XCTAssertEqual(answer, 1)
-    }
-
-    func test_aFailingProviderFallsThroughToTheNext() async throws {
-        let queue = ServiceQueue([failing("arc"), provider("woc", answers: 2)])
-
-        let answer = try await queue.resolve()
-
-        XCTAssertEqual(answer, 2, "one provider being down is not an outage")
-    }
-
-    func test_severalFailuresFallThroughToTheLast() async throws {
-        let queue = ServiceQueue([failing("arc"), failing("woc"), provider("bitails", answers: 3)])
-
-        let answer = try await queue.resolve()
-
-        XCTAssertEqual(answer, 3)
+        for row in cases {
+            do {
+                let answer = try await ServiceQueue(row.providers).resolve()
+                XCTAssertEqual(answer, row.expected, row.label)
+            } catch {
+                XCTFail("\(row.label): unexpected error \(error)")
+            }
+        }
     }
 
     /// The names matter. "The network failed" cannot be acted on; "ARC and WhatsOnChain both

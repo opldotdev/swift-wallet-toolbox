@@ -1,4 +1,5 @@
 import Foundation
+import BSVCore
 import BSVTransaction
 import BSVWallet
 import ToolboxCore
@@ -24,10 +25,7 @@ extension StorageClient {
                     "paymentRemittance": .object([
                         "derivationPrefix": .string(payment.derivationPrefix.base64),
                         "derivationSuffix": .string(payment.derivationSuffix.base64),
-                        "senderIdentityKey": .string(
-                            payment.senderIdentityKey.compressedBytes
-                                .map { String(format: "%02x", $0) }.joined()
-                        ),
+                        "senderIdentityKey": .string(Hex.encode(payment.senderIdentityKey.compressedBytes)),
                     ]),
                 ])
             case .basketInsertion(let insertion):

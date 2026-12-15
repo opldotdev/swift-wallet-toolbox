@@ -1,4 +1,5 @@
 import Foundation
+import BSVCore
 import ToolboxCore
 
 #if canImport(FoundationNetworking)
@@ -142,7 +143,7 @@ public struct Paymail: Sendable {
                 try await postDelivery(
                     url: try Self.capabilityURL(template: template, address: address),
                     body: try JSONEncoder().encode(
-                        DeliveryRequest(beef: Self.hex(beef), reference: reference, metadata: metadata)
+                        DeliveryRequest(beef: Hex.encode(beef), reference: reference, metadata: metadata)
                     )
                 )
                 return
@@ -159,7 +160,7 @@ public struct Paymail: Sendable {
                 url: try Self.capabilityURL(template: template, address: address),
                 body: try JSONEncoder().encode(
                     HexDeliveryRequest(
-                        hex: Self.hex(rawTransaction), reference: reference, metadata: metadata
+                        hex: Hex.encode(rawTransaction), reference: reference, metadata: metadata
                     )
                 )
             )
@@ -339,43 +340,11 @@ public struct Paymail: Sendable {
     }
 
     private static func decodeHex(_ text: String) throws -> [UInt8] {
-        let characters = text.utf8
-        guard characters.count <= maximumHexCharacters, characters.count.isMultiple(of: 2) else {
+        do {
+            return try Hex.decode(text, maximumDecodedByteCount: maximumHexCharacters / 2)
+        } catch {
             throw PaymailError.unreadableResponse
         }
-
-        var result: [UInt8] = []
-        result.reserveCapacity(characters.count / 2)
-        var iterator = characters.makeIterator()
-        while let highCharacter = iterator.next() {
-            guard let lowCharacter = iterator.next(),
-                  let high = hexNibble(highCharacter),
-                  let low = hexNibble(lowCharacter) else {
-                throw PaymailError.unreadableResponse
-            }
-            result.append((high << 4) | low)
-        }
-        return result
-    }
-
-    private static func hexNibble(_ character: UInt8) -> UInt8? {
-        switch character {
-        case 48...57: character - 48
-        case 65...70: character - 55
-        case 97...102: character - 87
-        default: nil
-        }
-    }
-
-    private static func hex(_ bytes: [UInt8]) -> String {
-        let alphabet = Array("0123456789abcdef".utf8)
-        var result = [UInt8]()
-        result.reserveCapacity(bytes.count * 2)
-        for byte in bytes {
-            result.append(alphabet[Int(byte >> 4)])
-            result.append(alphabet[Int(byte & 0x0f)])
-        }
-        return String(decoding: result, as: UTF8.self)
     }
 
     private static func capabilityURL(template: String, address: Address) throws -> URL {
