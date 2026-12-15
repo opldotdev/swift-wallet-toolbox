@@ -198,4 +198,14 @@ final class OutputDecodingTests: XCTestCase {
             }]}
             """)))
     }
+
+    /// Wire hex is plain hex digits, as in the reference `assertValidHex`. `UInt8(_:radix:)` once
+    /// let a signed pair such as "+a" through as a byte.
+    func test_hexAcceptsEitherCaseAndRefusesSignsAndOddLengths() {
+        XCTAssertEqual(StorageClient.hexBytes(""), [])
+        XCTAssertEqual(StorageClient.hexBytes("0aFf"), [0x0a, 0xff])
+        for text in ["+a", "-0", "0x00", "abc", " 0a"] {
+            XCTAssertNil(StorageClient.hexBytes(text), text)
+        }
+    }
 }
