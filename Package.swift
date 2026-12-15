@@ -218,8 +218,7 @@ let package = Package(
 
         // Scheduled background work: rebroadcast, proof collection, abandonment.
         .target(
-            name: "ToolboxMonitor",
-            dependencies: ["ToolboxCore", "ToolboxStorage", "ToolboxServices"]
+            name: "ToolboxMonitor"
         ),
 
         .testTarget(name: "ToolboxCoreTests", dependencies: ["ToolboxCore"]),
