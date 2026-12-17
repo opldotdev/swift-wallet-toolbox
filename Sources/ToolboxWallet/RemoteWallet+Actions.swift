@@ -91,6 +91,9 @@ extension RemoteWallet {
             throw WalletActionLifecycleError.unsupportedBatch
         }
         let funded = try await storage.createAction(auth, request, includeAllSourceTransactions: true)
+        // Set once a signed transaction is handed to storage to process: from then on it may be
+        // on its way, so a failure is never reported as inputs merely left reserved.
+        var submitted = false
         do {
             _ = try WalletBase64Data(base64: funded.reference)
             try Task.checkCancellation()
@@ -145,6 +148,7 @@ extension RemoteWallet {
                 try await pendingActions.insert(entry)
                 return result
             }
+            submitted = true
             let signed = try await finishAction(entry, spends: [:], options: nil)
             return try WalletCreateActionResult(
                 transactionID: signed.transactionID, transaction: signed.transaction,
@@ -154,8 +158,9 @@ extension RemoteWallet {
         } catch {
             // Storage reserved inputs for this action. Released, the caller gets the failure that
             // stopped it. Not confirmed released (the connection dropped, the task was cancelled,
-            // storage said no), the caller gets the reference with it, so it can release them
-            // later instead of leaving them locked until storage expires them.
+            // storage said no) before anything was submitted, the caller gets the reference with
+            // it, so it can release them later instead of leaving them locked until storage
+            // expires them. Once submitted it may have been broadcast: the failure itself.
             guard let reference = try? WalletBase64Data(base64: funded.reference) else { throw error }
             let released: Bool
             do {
@@ -169,7 +174,7 @@ extension RemoteWallet {
                     + "and abortAction did not release its inputs: \(ErrorDetail.describe(abortError))")
                 released = false
             }
-            guard released else { throw UnreleasedActionError(reference: reference, underlying: error) }
+            guard released || submitted else { throw UnreleasedActionError(reference: reference, underlying: error) }
             throw error
         }
     }
