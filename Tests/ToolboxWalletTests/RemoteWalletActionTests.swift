@@ -4,6 +4,7 @@ import BSVKeys
 import BSVScript
 import BSVTransaction
 import BSVWallet
+import ToolboxActions
 import ToolboxAuth
 import ToolboxBRC29
 import ToolboxCore
@@ -109,9 +110,96 @@ final class RemoteWalletActionTests: XCTestCase {
     func testSubstitutedFundingAmountIsRejectedBeforeSigning() async throws {
         let fixture = try Fixture(wrongAmount: true)
         do { _ = try await fixture.wallet.createAction(fixture.request()); XCTFail("trusted false amount") }
-        catch { }
+        catch { XCTAssertFalse(error is UnreleasedActionError, "Released: the caller gets the failure itself") }
         let methods = await fixture.transport.methods
         XCTAssertEqual(methods, ["createAction", "abortAction"])
+    }
+
+    /// Storage reserved the inputs, the wallet refused the funding, and the release did not get
+    /// through. The caller gets the reference, so it can release the inputs later.
+    func testAFailedCreateWhoseReleaseFailsKeepsTheReference() async throws {
+        for abort in [ActionTransport.Abort.fails, .refuses] {
+            let fixture = try Fixture(wrongAmount: true, abort: abort)
+            do {
+                _ = try await fixture.wallet.createAction(fixture.request(deferred: true))
+                XCTFail("trusted false amount")
+            } catch let error as UnreleasedActionError {
+                XCTAssertEqual(error.reference.base64, "dGVzdA==", "\(abort)")
+                XCTAssertFalse(error.underlying is UnreleasedActionError)
+            }
+            let methods = await fixture.transport.methods
+            XCTAssertEqual(methods, ["createAction", "abortAction"], "\(abort)")
+        }
+    }
+
+    /// The task is cancelled (a wallet lock) after storage reserved the inputs, and the release
+    /// does not get through either. The reference survives, with the cancellation under it.
+    func testACancelAfterFundingWhoseReleaseFailsKeepsTheReference() async throws {
+        let fixture = try Fixture(abort: .fails, cancelsCallerOnCreate: true)
+        do {
+            _ = try await fixture.wallet.createAction(fixture.request(deferred: true))
+            XCTFail("created after a cancel")
+        } catch let error as UnreleasedActionError {
+            XCTAssertEqual(error.reference.base64, "dGVzdA==")
+            XCTAssertTrue(error.underlying is CancellationError, "\(error.underlying)")
+        }
+        let methods = await fixture.transport.methods
+        XCTAssertEqual(methods, ["createAction", "abortAction"])
+    }
+
+    func testACancelAfterFundingThatIsReleasedThrowsTheCancellation() async throws {
+        let fixture = try Fixture(cancelsCallerOnCreate: true)
+        do {
+            _ = try await fixture.wallet.createAction(fixture.request(deferred: true))
+            XCTFail("created after a cancel")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+    }
+
+    /// Submitted for processing, then the answer was lost: it may have been broadcast. Storage
+    /// declining to abort it is no sign the inputs are free, so the failure is thrown as it is.
+    func testASubmittedActionWhoseAbortIsRefusedIsNotReportedAsUnreleased() async throws {
+        let fixture = try Fixture(processFails: true, abort: .refuses)
+        do {
+            _ = try await fixture.wallet.createAction(fixture.request())
+            XCTFail("processAction failed")
+        } catch {
+            XCTAssertFalse(error is UnreleasedActionError, "\(error)")
+            XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+        }
+        let methods = await fixture.transport.methods
+        XCTAssertEqual(methods, ["createAction", "processAction", "abortAction"])
+    }
+
+    /// The fee guard runs after storage reserved the inputs. A release that does not get through
+    /// keeps the reference, and the fee refusal stays readable under it.
+    func testAFeeRefusalWhoseReleaseFailsKeepsTheReferenceAndTheFee() async throws {
+        let fixture = try Fixture(abort: .fails, maximumFee: 5)
+        do {
+            _ = try await fixture.wallet.createAction(fixture.request(deferred: true))
+            XCTFail("paid a fee over the maximum")
+        } catch let error as UnreleasedActionError {
+            XCTAssertEqual(error.reference.base64, "dGVzdA==")
+            guard case ActionError.feeTooHigh(let paid, let maximum) = error.underlying else {
+                return XCTFail("\(error.underlying)")
+            }
+            XCTAssertEqual(paid, 10)
+            XCTAssertEqual(maximum, 5)
+        }
+        let methods = await fixture.transport.methods
+        XCTAssertEqual(methods, ["createAction", "abortAction"])
+    }
+
+    func testAFeeRefusalThatIsReleasedThrowsTheFeeRefusal() async throws {
+        let fixture = try Fixture(maximumFee: 5)
+        do {
+            _ = try await fixture.wallet.createAction(fixture.request(deferred: true))
+            XCTFail("paid a fee over the maximum")
+        } catch ActionError.feeTooHigh(let paid, let maximum) {
+            XCTAssertEqual(paid, 10)
+            XCTAssertEqual(maximum, 5)
+        }
     }
 
     /// A paymail host is told about the payment with its BEEF. When the funded graph cannot prove
@@ -281,7 +369,9 @@ final class RemoteWalletActionTests: XCTestCase {
 
         init(
             foreign: Bool = false, wrongAmount: Bool = false, omitsFunding: Bool = false,
-            isPayment: Bool = false, processStatus: String? = nil, processFails: Bool = false
+            isPayment: Bool = false, processStatus: String? = nil, processFails: Bool = false,
+            abort: ActionTransport.Abort = .releases, maximumFee: Int64 = 100_000,
+            cancelsCallerOnCreate: Bool = false
         ) throws {
             let key = try PrivateKey([UInt8](repeating: 1, count: 32))
             let spending = try BRC29.receivingPrivateKey(recipient: key, sender: key.publicKey, prefix: "Pr==", suffix: "Su==")
@@ -293,12 +383,14 @@ final class RemoteWalletActionTests: XCTestCase {
             )]) : nil
             transport = ActionTransport(
                 funding: funding, foreign: self.foreign, wrongAmount: wrongAmount, omitsFunding: omitsFunding,
-                isPayment: isPayment, processStatus: processStatus, processFails: processFails
+                isPayment: isPayment, processStatus: processStatus, processFails: processFails, abort: abort,
+                cancelsCallerOnCreate: cancelsCallerOnCreate
             )
             wallet = RemoteWallet(
                 storage: StorageClient(endpoint: URL(string: "https://storage.example")!, transport: transport),
                 identityKey: key,
-                auth: AuthID(identityKey: key.publicKey.compressedBytes.map { String(format: "%02x", $0) }.joined())
+                auth: AuthID(identityKey: key.publicKey.compressedBytes.map { String(format: "%02x", $0) }.joined()),
+                maximumFee: maximumFee
             )
         }
 
@@ -335,16 +427,31 @@ private actor ActionTransport: AuthenticatedTransport {
     let processStatus: String?
     /// `processAction` fails in transport, after the request has left.
     let processFails: Bool
+    /// How `abortAction` answers.
+    let abort: Abort
+    /// `createAction` reserves the inputs, then cancels the task that called it, as a wallet lock
+    /// does mid-funding.
+    let cancelsCallerOnCreate: Bool
     var methods: [String] = []
+
+    enum Abort: Sendable {
+        case releases
+        /// Storage answers `aborted: false`.
+        case refuses
+        /// The connection drops after the request left.
+        case fails
+    }
     private var processed: JSONValue?
 
     init(
         funding: Transaction, foreign: Transaction?, wrongAmount: Bool, omitsFunding: Bool = false,
-        isPayment: Bool = false, processStatus: String? = nil, processFails: Bool = false
+        isPayment: Bool = false, processStatus: String? = nil, processFails: Bool = false, abort: Abort = .releases,
+        cancelsCallerOnCreate: Bool = false
     ) {
+        self.cancelsCallerOnCreate = cancelsCallerOnCreate
         self.funding = funding; self.foreign = foreign; self.wrongAmount = wrongAmount
         self.omitsFunding = omitsFunding; self.isPayment = isPayment
-        self.processStatus = processStatus; self.processFails = processFails
+        self.processStatus = processStatus; self.processFails = processFails; self.abort = abort
     }
     func processArguments() -> JSONValue? { processed }
 
@@ -357,6 +464,7 @@ private actor ActionTransport: AuthenticatedTransport {
         let result: JSONValue
         switch name {
         case "createAction":
+            if cancelsCallerOnCreate { withUnsafeCurrentTask { $0?.cancel() } }
             if !isPayment { XCTAssertEqual(args["includeAllSourceTransactions"]?.boolValue, true) }
             let transactions = (foreign.map { [$0] } ?? []) + [funding]
             let inputs = try transactions.enumerated().map { index, tx -> JSONValue in
@@ -395,7 +503,12 @@ private actor ActionTransport: AuthenticatedTransport {
             } else {
                 result = .object(["sendWithResults": .array([])])
             }
-        case "abortAction": result = .object(["aborted": .bool(true)])
+        case "abortAction":
+            switch abort {
+            case .releases: result = .object(["aborted": .bool(true)])
+            case .refuses: result = .object(["aborted": .bool(false)])
+            case .fails: throw URLError(.networkConnectionLost)
+            }
         default: throw WalletActionLifecycleError.invalidFunding
         }
         return AuthenticatedResponse(statusCode: 200, headers: [:], body: Array(try JSONEncoder().encode(JSONValue.object([
