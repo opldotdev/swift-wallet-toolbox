@@ -57,6 +57,23 @@ public enum WalletActionLifecycleError: Error, Equatable, Sendable {
     case unsupportedBatch
 }
 
+/// `createAction` had storage fund an action, then failed, and storage did not confirm that it
+/// released the action's inputs. They stay reserved under `reference` until `abortAction` with it
+/// succeeds or storage expires them. `underlying` is the failure that stopped the action.
+public struct UnreleasedActionError: Error, Sendable, CustomStringConvertible {
+    public let reference: WalletBase64Data
+    public let underlying: any Error
+
+    public init(reference: WalletBase64Data, underlying: any Error) {
+        self.reference = reference
+        self.underlying = underlying
+    }
+
+    public var description: String {
+        "the action failed (\(ErrorDetail.describe(underlying))) and its inputs were not released"
+    }
+}
+
 extension RemoteWallet {
     public var storageEndpoint: URL { storage.endpoint }
 
@@ -135,16 +152,24 @@ extension RemoteWallet {
                 sendWithResults: signed.sendWithResults
             )
         } catch {
-            // Best effort: the caller gets the failure that stopped the action. A release that
-            // also fails leaves the inputs locked until storage expires them, so it is logged.
+            // Storage reserved inputs for this action. Released, the caller gets the failure that
+            // stopped it. Not confirmed released (the connection dropped, the task was cancelled,
+            // storage said no), the caller gets the reference with it, so it can release them
+            // later instead of leaving them locked until storage expires them.
+            guard let reference = try? WalletBase64Data(base64: funded.reference) else { throw error }
+            let released: Bool
             do {
-                _ = try await storage.abortAction(auth, WalletAbortActionRequest(
-                    reference: WalletBase64Data(base64: funded.reference)
-                ))
+                released = try await storage.abortAction(auth, WalletAbortActionRequest(reference: reference)).aborted
+                if !released {
+                    ToolboxLog.error("ToolboxWallet", "createAction failed (\(ErrorDetail.describe(error))) "
+                        + "and storage did not abort it")
+                }
             } catch let abortError {
                 ToolboxLog.error("ToolboxWallet", "createAction failed (\(ErrorDetail.describe(error))) "
                     + "and abortAction did not release its inputs: \(ErrorDetail.describe(abortError))")
+                released = false
             }
+            guard released else { throw UnreleasedActionError(reference: reference, underlying: error) }
             throw error
         }
     }

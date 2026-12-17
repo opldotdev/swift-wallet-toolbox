@@ -300,7 +300,7 @@ let package = Package(
             name: "ToolboxWalletTests",
             dependencies: [
                 "ToolboxWallet", "ToolboxStorage", "ToolboxStorageClient", "ToolboxBRC29",
-                "ToolboxPermissions", "ToolboxAuth", "ToolboxServices", "ToolboxPaymail",
+                "ToolboxPermissions", "ToolboxAuth", "ToolboxServices", "ToolboxPaymail", "ToolboxActions",
                 .product(name: "BSVAuth", package: "swift-sdk"),
                 .product(name: "BSVCore", package: "swift-sdk"),
                 .product(name: "BSVCrypto", package: "swift-sdk"),
